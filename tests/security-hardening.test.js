@@ -90,6 +90,7 @@ test('上传会话数量有每用户硬上限', {
     host: '127.0.0.1',
     dataDir: temporary,
     initialPassword: 'Tp123456',
+    seedDemoData: true,
     maxActiveUploadsPerUser: 1,
     maxActiveUploadsGlobal: 2,
     workerIntervalMs: 60

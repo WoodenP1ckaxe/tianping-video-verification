@@ -101,6 +101,7 @@ async function setupServer(t, config = {}) {
     host: '127.0.0.1',
     dataDir,
     initialPassword: 'Tp123456',
+    seedDemoData: true,
     workerIntervalMs: 600_000,
     ...config
   });

@@ -34,6 +34,9 @@ coverage/
 *.exe
 *.ico
 *.bmp
+# Generated ASR runtime directory. Build scripts recreate it from pinned,
+# SHA-256-verified release assets for each final package.
+/asr/
 
 # Editor and operating-system files
 $null

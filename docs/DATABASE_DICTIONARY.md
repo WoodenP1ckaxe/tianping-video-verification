@@ -31,7 +31,9 @@ PRAGMA foreign_key_list('records');
 | `cleanup_log` | 自增主键 | 容量策略清理的视频文件、时间与原因 |
 
 读数、卡片识别、人工核对、修改痕迹和判定快照以 JSON 文本保存在 `records` 中。
-`speech_json` 仅为早期数据库兼容列，新版本不再读写语音识别结果。
+`speech_json` 保存本地 ASR 的输出状态、识别文本、起止毫秒、真实 token 置信度、
+受控字段候选、九次编号匹配结果和待核对警告。音频不写入数据库，也不单独持久化；
+原始视频中的音轨仍是唯一音频证据。
 JSON 仍由应用层按固定形状校验；每次业务修改同时写入 `audit_logs`。
 
 旧数据库首次由新版本打开时会自动：
@@ -79,7 +81,7 @@ JSON 仍由应用层按固定形状校验；每次业务修改同时写入 `audi
 - `value`：十进制示值，单位 g；
 - `off`：视频内读数偏移秒数；
 - `conf`：0..1；
-- `stable`：是否有 ≥3 秒且变化 ≤1 个分度值的平台段；
+- `stable`：是否有 ≥2 秒且变化 ≤1 个分度值的平台段；
 - `screenshot`：相对数据目录的截图路径；
 - `range_transition_json`：双量程切换过程段起止秒数、前后样本数；
 - `conclusion / judgment_json / judged_at / rule_version`：固定判定结论、原因、

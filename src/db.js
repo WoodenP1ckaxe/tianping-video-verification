@@ -815,52 +815,57 @@ export function seedDatabase(db, config = {}) {
         failed_attempts, last_login, created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, 1, 0, NULL, ?, ?)
     `);
-    [
+    const initialUsers = [
       ['U000', '系统管理员', 'admin', '启用'],
       ['U001', '李一', 'inspector', '启用'],
       ['U002', '李二', 'inspector', '启用'],
-      ['U003', '齐一', 'verifier', '启用'],
-      ['U004', '王三', 'inspector', '停用']
-    ].forEach(([id, name, role, status]) => {
+      ['U003', '齐一', 'verifier', '启用']
+    ];
+    if (config.seedDemoData === true) {
+      initialUsers.push(['U004', '王三', 'inspector', '停用']);
+    }
+    initialUsers.forEach(([id, name, role, status]) => {
       insertUser.run(id, name, role, status, passwordHash, timestamp, timestamp);
     });
 
-    const insertDevice = db.prepare(`
-      INSERT OR IGNORE INTO devices (
-        id, unique_no, dept, max_g, d_mg, range_count,
-        range1_max, range1_d, range2_max, range2_d, internal_cal,
-        point1, point2, point3, point_range_json, tol, default_box,
-        qr_content, status, remark, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    insertDevice.run(
-      'F001', 'DZTP170911C', '化学室', 220, 0.1, 1,
-      220, 0.1, null, null, '手动触发',
-      200, 50, 10, '[1,1,1]', 0.05, 'FM2512920',
-      '天平编号', '在用', 'Sartorius 七段码 LCD 显示屏', timestamp, timestamp
-    );
-    insertDevice.run(
-      'F002', 'SJS2605002', '化学室', 120, 0.1, 2,
-      120, 0.1, 40, 0.01, '自动触发',
-      100, 20, 2, '[1,2,2]', 0.05, 'FM2512921',
-      '天平唯一号', '在用', 'Mettler Toledo 彩色触摸屏，双量程', timestamp, timestamp
-    );
-    insertDevice.run(
-      'F003', 'SJS2401007', '理化室', 620, 1, 1,
-      620, 1, null, null, 'NA',
-      500, 100, 20, '[1,1,1]', 0.05, 'FM2512922',
-      '天平编号', '停用', '设备送检，停用期间不生成新记录', timestamp, timestamp
-    );
+    if (config.seedDemoData === true) {
+      const insertDevice = db.prepare(`
+        INSERT OR IGNORE INTO devices (
+          id, unique_no, dept, max_g, d_mg, range_count,
+          range1_max, range1_d, range2_max, range2_d, internal_cal,
+          point1, point2, point3, point_range_json, tol, default_box,
+          qr_content, status, remark, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      insertDevice.run(
+        'F001', 'DZTP170911C', '化学室', 220, 0.1, 1,
+        220, 0.1, null, null, '手动触发',
+        200, 50, 10, '[1,1,1]', 0.05, 'FM2512920',
+        '天平编号', '在用', 'Sartorius 七段码 LCD 显示屏', timestamp, timestamp
+      );
+      insertDevice.run(
+        'F002', 'SJS2605002', '化学室', 120, 0.1, 2,
+        120, 0.1, 40, 0.01, '自动触发',
+        100, 20, 2, '[1,2,2]', 0.05, 'FM2512921',
+        '天平唯一号', '在用', 'Mettler Toledo 彩色触摸屏，双量程', timestamp, timestamp
+      );
+      insertDevice.run(
+        'F003', 'SJS2401007', '理化室', 620, 1, 1,
+        620, 1, null, null, 'NA',
+        500, 100, 20, '[1,1,1]', 0.05, 'FM2512922',
+        '天平编号', '停用', '设备送检，停用期间不生成新记录', timestamp, timestamp
+      );
 
-    const insertBox = db.prepare(`
-      INSERT OR IGNORE INTO weight_boxes (
-        id, status, remark, last_use, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?)
-    `);
-    insertBox.run('FM2512920', '启用', '200g / 50g / 10g 一组', '2026-09-28', timestamp, timestamp);
-    insertBox.run('FM2512921', '启用', '100g / 20g / 2g 一组', '2026-09-28', timestamp, timestamp);
-    insertBox.run('FM2512922', '启用', '500g / 100g / 20g 一组', '2026-09-19', timestamp, timestamp);
-    insertBox.run('FM2410088', '停用', '砝码盒胶带磨损待送检', '2026-06-28', timestamp, timestamp);
+      const insertBox = db.prepare(`
+        INSERT OR IGNORE INTO weight_boxes (
+          id, status, remark, last_use, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+      `);
+      insertBox.run('FM2512920', '启用', '200g / 50g / 10g 一组', '2026-09-28', timestamp, timestamp);
+      insertBox.run('FM2512921', '启用', '100g / 20g / 2g 一组', '2026-09-28', timestamp, timestamp);
+      insertBox.run('FM2512922', '启用', '500g / 100g / 20g 一组', '2026-09-19', timestamp, timestamp);
+      insertBox.run('FM2410088', '停用', '砝码盒胶带磨损待送检', '2026-06-28', timestamp, timestamp);
+    }
 
     const insertDictionary = db.prepare(`
       INSERT OR IGNORE INTO dictionary_items (
@@ -909,129 +914,131 @@ export function seedDatabase(db, config = {}) {
       insertSetting.run(key, jsonString(value), timestamp, 'U000');
     });
 
-    seedTask(db, {
-      id: 'T-20260928-002',
-      file: 'VID_20260928_0831.mp4',
-      size: 26.9,
-      device: 'F001',
-      user: 'U001',
-      status: '已完成',
-      startTime: '2026-09-28 08:31',
-      queuedAt: '2026-09-28 08:33',
-      startedAt: '2026-09-28 08:35',
-      finishedAt: '2026-09-28 08:46',
-      durationMs: 660000,
-      recordId: '20260928-F001-01',
-      sha: 'a7f3c9e2b41d8c05'
-    });
-    seedTask(db, {
-      id: 'T-20260928-001',
-      file: 'VID_20260928_0758.mp4',
-      size: 29.6,
-      device: 'F002',
-      user: 'U002',
-      status: '已完成',
-      startTime: '2026-09-28 07:58',
-      queuedAt: '2026-09-28 08:00',
-      startedAt: '2026-09-28 08:02',
-      finishedAt: '2026-09-28 08:15',
-      durationMs: 780000,
-      recordId: '20260928-F002-01',
-      sha: 'e5a1c4730bd9f260'
-    });
-    seedTask(db, {
-      id: 'T-20260926-001',
-      file: 'VID_20260926_0812.mp4',
-      size: 24.8,
-      device: 'F001',
-      user: 'U001',
-      status: '已完成',
-      startTime: '2026-09-26 08:12',
-      queuedAt: '2026-09-26 08:14',
-      startedAt: '2026-09-26 08:16',
-      finishedAt: '2026-09-26 08:29',
-      durationMs: 780000,
-      recordId: '20260926-F001-03',
-      sha: 'd92b7f140c8a3e51'
-    });
+    if (config.seedDemoData === true) {
+      seedTask(db, {
+        id: 'T-20260928-002',
+        file: 'VID_20260928_0831.mp4',
+        size: 26.9,
+        device: 'F001',
+        user: 'U001',
+        status: '已完成',
+        startTime: '2026-09-28 08:31',
+        queuedAt: '2026-09-28 08:33',
+        startedAt: '2026-09-28 08:35',
+        finishedAt: '2026-09-28 08:46',
+        durationMs: 660000,
+        recordId: '20260928-F001-01',
+        sha: 'a7f3c9e2b41d8c05'
+      });
+      seedTask(db, {
+        id: 'T-20260928-001',
+        file: 'VID_20260928_0758.mp4',
+        size: 29.6,
+        device: 'F002',
+        user: 'U002',
+        status: '已完成',
+        startTime: '2026-09-28 07:58',
+        queuedAt: '2026-09-28 08:00',
+        startedAt: '2026-09-28 08:02',
+        finishedAt: '2026-09-28 08:15',
+        durationMs: 780000,
+        recordId: '20260928-F002-01',
+        sha: 'e5a1c4730bd9f260'
+      });
+      seedTask(db, {
+        id: 'T-20260926-001',
+        file: 'VID_20260926_0812.mp4',
+        size: 24.8,
+        device: 'F001',
+        user: 'U001',
+        status: '已完成',
+        startTime: '2026-09-26 08:12',
+        queuedAt: '2026-09-26 08:14',
+        startedAt: '2026-09-26 08:16',
+        finishedAt: '2026-09-26 08:29',
+        durationMs: 780000,
+        recordId: '20260926-F001-03',
+        sha: 'd92b7f140c8a3e51'
+      });
 
-    seedRecord(db, {
-      id: '20260928-F001-01',
-      date: '2026-09-28',
-      device: 'F001',
-      inspector: 'U001',
-      box: 'FM2512920',
-      startTime: '2026-09-28 08:31',
-      duration: 393,
-      file: 'VID_20260928_0831.mp4',
-      fileSize: 26.9,
-      sha: 'a7f3c9e2b41d8c05',
-      status: '已复核确认',
-      cleanliness: '是',
-      level: '是',
-      internalCal: '是',
-      remark: '无',
-      readouts: singlePassReadouts(),
-      personCard: { account: 'U001', conf: 0.997 },
-      deviceCard: { code: 'F001', conf: 0.996 },
-      analyzedAt: '2026-09-28 08:46',
-      taskId: 'T-20260928-002',
-      submittedBy: 'U001',
-      submittedAt: '2026-09-28 08:52',
-      submittedFrom: 'PC-Chrome / 192.0.2.51',
-      verifiedBy: 'U003',
-      verifiedAt: '2026-09-28 09:14',
-      verifiedFrom: 'PC-Edge / 192.0.2.44'
-    });
+      seedRecord(db, {
+        id: '20260928-F001-01',
+        date: '2026-09-28',
+        device: 'F001',
+        inspector: 'U001',
+        box: 'FM2512920',
+        startTime: '2026-09-28 08:31',
+        duration: 393,
+        file: 'VID_20260928_0831.mp4',
+        fileSize: 26.9,
+        sha: 'a7f3c9e2b41d8c05',
+        status: '已复核确认',
+        cleanliness: '是',
+        level: '是',
+        internalCal: '是',
+        remark: '无',
+        readouts: singlePassReadouts(),
+        personCard: { account: 'U001', conf: 0.997 },
+        deviceCard: { code: 'F001', conf: 0.996 },
+        analyzedAt: '2026-09-28 08:46',
+        taskId: 'T-20260928-002',
+        submittedBy: 'U001',
+        submittedAt: '2026-09-28 08:52',
+        submittedFrom: 'PC-Chrome / 192.0.2.51',
+        verifiedBy: 'U003',
+        verifiedAt: '2026-09-28 09:14',
+        verifiedFrom: 'PC-Edge / 192.0.2.44'
+      });
 
-    seedRecord(db, {
-      id: '20260928-F002-01',
-      date: '2026-09-28',
-      device: 'F002',
-      inspector: 'U002',
-      box: 'FM2512921',
-      startTime: '2026-09-28 07:58',
-      duration: 388,
-      file: 'VID_20260928_0758.mp4',
-      fileSize: 29.6,
-      sha: 'e5a1c4730bd9f260',
-      status: '已提交',
-      cleanliness: '是',
-      level: '是',
-      internalCal: '是',
-      remark: '高量程 3 次 → 切换至低量程 6 次',
-      readouts: dualPassReadouts(),
-      personCard: { account: 'U002', conf: 0.997 },
-      deviceCard: { code: 'SJS2605002', conf: 0.996 },
-      analyzedAt: '2026-09-28 08:15',
-      taskId: 'T-20260928-001',
-      submittedBy: 'U002',
-      submittedAt: '2026-09-28 08:24',
-      submittedFrom: '手机-Chrome / 192.0.2.18'
-    });
+      seedRecord(db, {
+        id: '20260928-F002-01',
+        date: '2026-09-28',
+        device: 'F002',
+        inspector: 'U002',
+        box: 'FM2512921',
+        startTime: '2026-09-28 07:58',
+        duration: 388,
+        file: 'VID_20260928_0758.mp4',
+        fileSize: 29.6,
+        sha: 'e5a1c4730bd9f260',
+        status: '已提交',
+        cleanliness: '是',
+        level: '是',
+        internalCal: '是',
+        remark: '高量程 3 次 → 切换至低量程 6 次',
+        readouts: dualPassReadouts(),
+        personCard: { account: 'U002', conf: 0.997 },
+        deviceCard: { code: 'SJS2605002', conf: 0.996 },
+        analyzedAt: '2026-09-28 08:15',
+        taskId: 'T-20260928-001',
+        submittedBy: 'U002',
+        submittedAt: '2026-09-28 08:24',
+        submittedFrom: '手机-Chrome / 192.0.2.18'
+      });
 
-    seedRecord(db, {
-      id: '20260926-F001-03',
-      date: '2026-09-26',
-      device: 'F001',
-      inspector: 'U001',
-      box: 'FM2512920',
-      startTime: '2026-09-26 08:12',
-      duration: 355,
-      file: 'VID_20260926_0812.mp4',
-      fileSize: 24.8,
-      sha: 'd92b7f140c8a3e51',
-      status: '待提交',
-      cleanliness: '是',
-      level: '是',
-      internalCal: 'NA',
-      remark: '无',
-      readouts: lowConfidenceReadouts(),
-      personCard: { account: 'U001', conf: 0.996 },
-      deviceCard: { code: 'F001', conf: 0.995 },
-      analyzedAt: '2026-09-26 08:29',
-      taskId: 'T-20260926-001'
-    });
+      seedRecord(db, {
+        id: '20260926-F001-03',
+        date: '2026-09-26',
+        device: 'F001',
+        inspector: 'U001',
+        box: 'FM2512920',
+        startTime: '2026-09-26 08:12',
+        duration: 355,
+        file: 'VID_20260926_0812.mp4',
+        fileSize: 24.8,
+        sha: 'd92b7f140c8a3e51',
+        status: '待提交',
+        cleanliness: '是',
+        level: '是',
+        internalCal: 'NA',
+        remark: '无',
+        readouts: lowConfidenceReadouts(),
+        personCard: { account: 'U001', conf: 0.996 },
+        deviceCard: { code: 'F001', conf: 0.995 },
+        analyzedAt: '2026-09-26 08:29',
+        taskId: 'T-20260926-001'
+      });
+    }
 
     insertAudit(db, {
       time: timestamp,
@@ -1041,7 +1048,9 @@ export function seedDatabase(db, config = {}) {
       type: '系统初始化',
       objectType: '系统',
       objectId: 'v1',
-      after: '初始账号、天平档案、砝码盒与默认模板已创建',
+      after: config.seedDemoData === true
+        ? '初始账号、演示档案与默认模板已创建'
+        : '需求规定的初始账号、系统字典与默认模板已创建',
       result: '成功'
     });
   });
@@ -1311,6 +1320,7 @@ export function mapRecord(row) {
     internalCal: row.internal_cal,
     remark: row.remark,
     readouts: jsonParse(row.readouts_json, []),
+    speech: jsonParse(row.speech_json, {}),
     personCard: jsonParse(row.person_card_json, {}),
     deviceCard: jsonParse(row.device_card_json, {}),
     rangeSwitch: truthy(row.range_switch),

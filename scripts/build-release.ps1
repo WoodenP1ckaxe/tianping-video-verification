@@ -20,6 +20,7 @@ if (-not $AssetCache) {
   $AssetCache = Join-Path $root "verification\release-assets"
 }
 $AssetCache = [System.IO.Path]::GetFullPath($AssetCache)
+$env:TIANPING_ASSET_CACHE = $AssetCache
 $buildRoot = Join-Path $root "verification\release-build"
 $releaseRoot = Join-Path $root ("release\v" + $Version)
 $rootPrefix = [System.IO.Path]::GetFullPath($root).TrimEnd('\') + '\'
@@ -159,6 +160,13 @@ function Build-Windows([string]$NodeLicense, [string]$FfmpegLicense, [string]$Br
   $control = Join-Path $payload "control"
   New-Item -ItemType Directory -Path $runtime, $control -Force | Out-Null
   Copy-App $app
+  & node (Join-Path $root "scripts\prepare-asr-assets.mjs") `
+    --platform win32 `
+    --target (Join-Path $app "asr") `
+    --cache $AssetCache
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $app "asr\bin\win32\whisper-cli.exe"))) {
+    throw "Windows ASR 运行资产准备失败"
+  }
 
   $nodeExe = $env:TIANPING_NODE_EXE
   if (-not $nodeExe) { $nodeExe = Join-Path "C:\Program Files\nodejs" "node.exe" }
@@ -241,6 +249,13 @@ function Build-Linux([string]$NodeLicense, [string]$FfmpegLicense, [string]$Bran
   $control = Join-Path $stage "control"
   New-Item -ItemType Directory -Path $runtimeBin, (Join-Path $runtime "fonts"), $control -Force | Out-Null
   Copy-App $app
+  & node (Join-Path $root "scripts\prepare-asr-assets.mjs") `
+    --platform linux `
+    --target (Join-Path $app "asr") `
+    --cache $AssetCache
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $app "asr\bin\linux\whisper-cli"))) {
+    throw "Linux ASR 运行资产准备失败"
+  }
   $nodeExtract = Get-ChildItem -LiteralPath $extractNode -Directory | Select-Object -First 1
   if (-not $NodeLicense) {
     $NodeLicense = Join-Path $nodeExtract.FullName "LICENSE"
@@ -272,9 +287,29 @@ if (-not (Test-Path -LiteralPath (Join-Path $AssetCache "NotoSansCJKsc-VF.ttf"))
   & (Join-Path $root "scripts\fetch-release-assets.mjs")
   if ($LASTEXITCODE -ne 0) { throw "发布资源准备失败" }
 }
+$asrCacheFiles = @(
+  "whisper-bin-x64.zip",
+  "whisper-bin-ubuntu-x64.tar.gz",
+  "ggml-base-q5_1.bin",
+  "ggml-silero-v6.2.0.bin",
+  "WHISPER-CPP-LICENSE.txt",
+  "WHISPER-MODEL-LICENSE.txt",
+  "SILERO-VAD-LICENSE.txt"
+)
+$missingAsrAssets = $asrCacheFiles | Where-Object {
+  -not (Test-Path -LiteralPath (Join-Path $AssetCache $_))
+}
+if ($missingAsrAssets) {
+  & node (Join-Path $root "scripts\fetch-release-assets.mjs") --asr
+  if ($LASTEXITCODE -ne 0) { throw "ASR 固定资产下载失败" }
+}
 
 Reset-ManagedDirectory $buildRoot
-Reset-ManagedDirectory $releaseRoot
+if ($WindowsOnly -or $LinuxOnly) {
+  New-Item -ItemType Directory -Path $releaseRoot -Force | Out-Null
+} else {
+  Reset-ManagedDirectory $releaseRoot
+}
 $brandingRoot = Join-Path $buildRoot "branding"
 & (Join-Path $root "scripts\build-app-icon.ps1") -OutputDirectory $brandingRoot
 
@@ -313,9 +348,17 @@ $releaseNotes = @"
 - 中文快速使用说明
 - SHA-256 完整性校验文件
 
-Windows 和 Linux 安装包均内置 Node.js 24、FFmpeg/FFprobe、中文字体和纯离线
-PDFium 预览组件。安装及运行不需要联网，不依赖客户预先安装 Docker、Node.js 或
-FFmpeg。
+Windows 和 Linux 安装包均内置 Node.js 24、FFmpeg/FFprobe、中文字体、纯离线
+PDFium 预览组件、whisper.cpp 1.9.2、Whisper base q5_1 量化模型和 Silero VAD。
+安装及运行不需要联网，不依赖客户预先安装 Docker、Node.js、FFmpeg 或语音模型。
+
+Windows 安装器提供“默认安装”和“自定义安装”：默认安装包含全部组件，系统监听
+局域网并显示本机与局域网访问地址；自定义安装可选择安装目录、离线 ASR 和文档组件。
+局域网客户端无法访问时，需要在 Windows 防火墙中放行内部 Node.js 或当前 TCP 端口。
+
+正式安装包首次初始化只创建需求规定的初始账号、系统字典和默认模板；不会写入演示
+天平、砝码盒、任务或校验记录。开发或培训演示需在全新数据目录显式设置
+`SEED_DEMO_DATA=true`。
 
 ## 首次使用
 

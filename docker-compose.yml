@@ -1,9 +1,11 @@
 services:
   tianping:
-    image: tianping-system:1.0.9
+    image: tianping-system:1.0.10
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        TIANPING_GITHUB_MIRROR: "${TIANPING_GITHUB_MIRROR:-https://ghproxy.net/}"
     container_name: tianping-system
     restart: unless-stopped
     ports:
@@ -14,16 +16,27 @@ services:
       DATA_DIR: /app/data
       HOST: 0.0.0.0
       PORT: 8080
-      PDF_FONT_PATH: /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
+      PDF_FONT_PATH: /usr/share/fonts/truetype/tianping/NotoSansCJKsc-VF.ttf
       DISPLAY_REGION: "${DISPLAY_REGION:-}"
       SECURE_COOKIE: "${SECURE_COOKIE:-false}"
       INITIAL_PASSWORD: "${INITIAL_PASSWORD:?首次启动前必须设置 INITIAL_PASSWORD}"
+      SEED_DEMO_DATA: "${SEED_DEMO_DATA:-false}"
       TRUST_PROXY: "${TRUST_PROXY:-}"
       MAX_ACTIVE_UPLOADS_PER_USER: "${MAX_ACTIVE_UPLOADS_PER_USER:-3}"
       MAX_ACTIVE_UPLOADS_GLOBAL: "${MAX_ACTIVE_UPLOADS_GLOBAL:-10}"
       MAX_TEMP_UPLOAD_BYTES: "${MAX_TEMP_UPLOAD_BYTES:-2147483648}"
       UPLOAD_SESSION_TTL_MINUTES: "${UPLOAD_SESSION_TTL_MINUTES:-120}"
       MIN_FREE_DISK_BYTES: "${MIN_FREE_DISK_BYTES:-536870912}"
+      ASR_ENABLED: "${ASR_ENABLED:-true}"
+      ASR_BINARY_PATH: "${ASR_BINARY_PATH:-/app/asr/bin/linux/whisper-cli}"
+      ASR_MODEL_PATH: "${ASR_MODEL_PATH:-/app/asr/models/ggml-base-q5_1.bin}"
+      ASR_VAD_MODEL_PATH: "${ASR_VAD_MODEL_PATH:-/app/asr/models/ggml-silero-v6.2.0.bin}"
+      ASR_LANGUAGE: "${ASR_LANGUAGE:-zh}"
+      ASR_THREADS: "${ASR_THREADS:-2}"
+      ASR_TIMEOUT_MS: "${ASR_TIMEOUT_MS:-600000}"
+      ASR_MIN_CONFIDENCE: "${ASR_MIN_CONFIDENCE:-0.8}"
+      ASR_VAD_THRESHOLD: "${ASR_VAD_THRESHOLD:-0.5}"
+      ASR_SEQUENCE_MATCH_SECONDS: "${ASR_SEQUENCE_MATCH_SECONDS:-20}"
     volumes:
       - ./data:/app/data
     read_only: true

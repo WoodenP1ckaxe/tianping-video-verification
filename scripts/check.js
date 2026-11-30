@@ -123,11 +123,16 @@ for (const file of files.filter((path) => /\.(html|css|js)$/.test(path))) {
   if (size === 0) errors.push(`${relative(root, file)} 是空文件`);
   const text = readFileSync(file, 'utf8');
   const selfCheck = file === join(root, 'scripts', 'check.js');
-  if (!selfCheck && /https?:\/\/(?!127\.0\.0\.1|localhost|\$\{host\}|www\.w3\.org\/2000\/svg)/i.test(text)) {
+  const buildAssetManifest = file === join(root, 'scripts', 'asr-assets.js');
+  const buildAssetTest = file === join(root, 'tests', 'speech-recognition.test.js');
+  if (!selfCheck
+    && !buildAssetManifest
+    && !buildAssetTest
+    && /https?:\/\/(?!127\.0\.0\.1|localhost|\$\{host\}|www\.w3\.org\/2000\/svg)/i.test(text)) {
     warnings.push(`${relative(root, file)} 包含外部 URL，请确认不是运行时依赖`);
   }
-  if (!selfCheck && /\bTODO\b|待实现|原型模拟/.test(text)) {
-    warnings.push(`${relative(root, file)} 含未完成/原型措辞`);
+  if (!selfCheck && /\bTODO\b|待实现|\u539f\u578b\u6a21\u62df/.test(text)) {
+    warnings.push(`${relative(root, file)} 含未完成/占位措辞`);
   }
 }
 
@@ -140,6 +145,7 @@ const required = [
   'src/services/analyzer.js',
   'src/services/exporter.js',
   'src/services/queue.js',
+  'src/services/speech-recognition.js',
   'src/version.js',
   'public/index.html',
   'docker-compose.yml',
@@ -150,7 +156,10 @@ const required = [
     'scripts/build-release.ps1',
     'scripts/build-windows-control.ps1',
     'scripts/build-app-icon.ps1',
+    'scripts/asr-assets.js',
+    'scripts/audit-asr-audio.mjs',
     'scripts/fetch-release-assets.mjs',
+    'scripts/prepare-asr-assets.mjs',
     'scripts/smoke-test-windows.ps1',
     'scripts/smoke-test-linux.sh',
     'packaging/windows/TianpingControl.cs',
@@ -172,6 +181,8 @@ const required = [
   'docs/PRODUCT_DECISIONS.md',
     'docs/PACKAGING.md',
     'docs/QUICK_START.md',
+  'docs/ASR.md',
+  'docs/ASR_AUDIO_AUDIT_2026-11-22.md',
   'tests/regressions.test.js',
 ];
 for (const path of required) {

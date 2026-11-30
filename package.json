@@ -1,6 +1,6 @@
 {
   "name": "tianping-video-verification",
-  "version": "1.0.9",
+  "version": "1.0.10",
   "private": true,
   "type": "module",
   "description": "电子天平日常校验视频分析系统",
@@ -12,6 +12,8 @@
     "dev": "node --watch server.js",
     "test": "node --test --test-concurrency=1",
     "check": "node scripts/check.js",
+    "audit:asr": "node scripts/audit-asr-audio.mjs",
+    "prepare:asr": "node scripts/fetch-release-assets.mjs --asr && node scripts/prepare-asr-assets.mjs",
     "repo:status": "node scripts/repo-manager.mjs status",
     "repo:check": "node scripts/repo-manager.mjs check",
     "repo:create": "node scripts/repo-manager.mjs create",

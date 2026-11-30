@@ -603,6 +603,11 @@ function formatDateTime(value = new Date()) {
   return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`;
 }
 
+function formatOptionalDateTime(value, fallback) {
+  if (value === null || value === undefined || value === '') return fallback;
+  return formatDateTime(value) || fallback;
+}
+
 function formatPdfDate(value) {
   const date = value instanceof Date ? value : new Date(value);
   const yyyy = date.getUTCFullYear();
@@ -900,12 +905,13 @@ function drawRecordPage(document, record, device, options = {}) {
     top += reasonHeight + 13;
   }
 
+  const signatureTop = top;
   drawCellText(document, margin, top, width / 2, 35,
-    `校验人员：${options.inspectorName || record.inspector || '—'}\n提交时间：${safeText(formatDateTime(record.submittedAt), '未提交')}`, {
+    `校验人员：${options.inspectorName || record.inspector || '—'}\n提交时间：${formatOptionalDateTime(record.submittedAt, '未提交')}`, {
       size: 8.2,
     });
   drawCellText(document, margin + width / 2, top, width / 2, 35,
-    `复核确认人：${options.verifierName || record.verifiedBy || '—'}\n复核时间：${safeText(formatDateTime(record.verifiedAt), '未复核')}`, {
+    `复核确认人：${options.verifierName || record.verifiedBy || '—'}\n复核时间：${formatOptionalDateTime(record.verifiedAt, '未复核')}`, {
       size: 8.2,
     });
   top += 48;
@@ -914,13 +920,31 @@ function drawRecordPage(document, record, device, options = {}) {
     options.footerNote || '注：出现异常时应在备注栏准确记录，必要时及时报修。',
     options.footerExtra
   ].filter(Boolean).join('\n');
-  document.text(margin, Math.max(44, page.height - top - 34), footerNote, {
-    size: 7.8,
-    color: [0.32, 0.36, 0.40],
+  const footerSize = 6.3;
+  const lineHeight = 7;
+  const formulaY = margin + 5;
+  const footerTop = Math.max(
+    formulaY + 7,
+    page.height - (signatureTop + 35) - 4
+  );
+  const maxFooterLines = Math.max(
+    1,
+    Math.floor((footerTop - formulaY - 5) / lineHeight) + 1
+  );
+  const wrappedFooter = document.wrap(footerNote, width, footerSize);
+  const footerLines = wrappedFooter.slice(0, maxFooterLines);
+  if (wrappedFooter.length > maxFooterLines) {
+    footerLines[footerLines.length - 1] = `${footerLines.at(-1).slice(0, -1)}…`;
+  }
+  footerLines.forEach((line, index) => {
+    document.text(margin, footerTop - index * lineHeight, line, {
+      size: footerSize,
+      color: [0.32, 0.36, 0.40],
+    });
   });
-  document.text(margin, Math.max(28, page.height - top - 54),
+  document.text(margin, formulaY,
     `判定式：|I−L| ≤ ${evaluation.tol}%×L；导出时间：${formatDateTime(options.exportedAt || new Date())}`, {
-      size: 7.5,
+      size: 6.5,
       color: [0.42, 0.46, 0.50],
     });
   drawWatermark(document, watermark);
@@ -1496,7 +1520,7 @@ export function generateSopPdf(options = {}) {
   });
   layout.top = 300;
   heading('目的与适用范围', 1);
-  paragraph('本流程用于指导检验人员、复核确认人员和管理员完成电子天平日常校验视频的拍摄、上传、自动分析、人工核对、电子确认、复核与归档。系统以本地视觉识别为主，不使用语音识别。');
+  paragraph('本流程用于指导检验人员、复核确认人员和管理员完成电子天平日常校验视频的拍摄、上传、自动分析、人工核对、电子确认、复核与归档。系统使用本地视觉识别，并可选启用离线语音关键词识别；语音只生成辅助候选，稳定读数段仍是称重次数的主依据。');
   note('最重要的原则：正式记录必须同时具备唯一人员身份、唯一设备身份、九次可核验读数及其真实视频帧证据。');
   heading('开始前准备', 2);
   bullet('确认浏览器可访问内网系统地址，屏幕分辨率建议不低于 1280 × 720。');
@@ -1509,11 +1533,11 @@ export function generateSopPdf(options = {}) {
   heading('七步完成一次校验', 1);
   const steps = [
     ['1. 出示身份卡', '开始拍摄后先出示本人人员卡至少 2 秒。设备卡已长期贴在设备上时可同时出现在同一画面。'],
-    ['2. 拍摄九次称量', '按 L1 三次、L2 三次、L3 称量完成九次读数。每次示值稳定停留至少 3 秒，镜头不要晃动或遮挡。'],
-    ['3. 上传视频', '进入“上传校验视频”，确认文件、大小与拍摄开始时间。支持 MP4 / MOV，单个文件不超过 500 MB。'],
+    ['2. 拍摄九次称量', '按 L1 三次、L2 三次、L3 称量完成九次读数。每次示值稳定停留至少 2 秒，镜头不要晃动或遮挡。'],
+    ['3. 上传视频', '进入“上传校验视频”，确认文件、大小与拍摄开始时间。支持常见视频格式，单个文件不超过 1 GB；非 H.264/AAC MP4 会在服务端自动转码。'],
     ['4. 等待自动分析', '任务按上传顺序串行处理。完成后可从“我的分析任务”打开记录；失败时阅读任务原因，不要重复提交同一视频。'],
     ['5. 核对识别结果', '逐项查看读数值、识别帧、时间、置信度和异常提示。发现识别错误时修正并填写理由。'],
-    ['6. 人工观察确认', '根据现场实际观察选择“清洁”“水平调节”“内部校正是否通过”，填写砝码盒编号和备注。'],
+    ['6. 人工观察确认', '根据现场实际观察选择“清洁”“水平调节”“内部校正是否通过”，填写砝码盒编号和备注。若显示语音候选，可由检验人员核对后采用；低置信或编号冲突必须人工确认。'],
     ['7. 提交、复核与归档', '提交即形成电子签名。复核确认人员检查证据后确认或退回；确认后的正式 PDF 用于打印留档。'],
   ];
   for (const [title, text] of steps) {

@@ -66,11 +66,16 @@ export class StorageService {
     return Number(getSetting(this.db, 'videoQuotaGb', 200));
   }
 
-  setQuotaGb(actor, value) {
+  validateQuotaGb(value) {
     const quota = Number(value);
     if (!Number.isFinite(quota) || quota < 1 || quota > 100000) {
       throw new HttpError(400, 'INVALID_QUOTA', '视频配额必须是 1GB 以上、100000GB 以下的数值');
     }
+    return quota;
+  }
+
+  setQuotaGb(actor, value) {
+    const quota = this.validateQuotaGb(value);
     const before = this.getQuotaGb();
     setSetting(this.db, 'videoQuotaGb', quota, actor.user.id);
     audit(this.db, actor, {

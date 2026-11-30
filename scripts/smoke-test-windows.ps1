@@ -57,6 +57,10 @@ try {
   $portMatch = Select-String -LiteralPath $settingsPath -Pattern '^PORT=(\d+)$'
   if (-not $portMatch) { throw "未读取到服务端口" }
   $port = [int]$portMatch.Matches[0].Groups[1].Value
+  $hostMatch = Select-String -LiteralPath $settingsPath -Pattern '^HOST=(.+)$'
+  if (-not $hostMatch -or $hostMatch.Matches[0].Groups[1].Value -ne "0.0.0.0") {
+    throw "Windows 默认安装未开放局域网监听"
+  }
   $url = "http://127.0.0.1:$port"
 
   $healthy = $false

@@ -13,7 +13,9 @@ import {
   AnalyzerError,
   analyzeVideo,
   getAnalyzerStatus,
+  MAX_VIDEO_BYTES,
   metadataStartTime,
+  mediaNeedsTranscode,
   parseCardIdentities,
 } from '../src/services/analyzer.js';
 import { evaluateRecord } from '../src/rules.js';
@@ -72,6 +74,7 @@ const samples = [
     sha256: '574C0617BAE5AAD69AD7B318EE59F5E22C87311DC0D4931CB1E5D90148A30B32',
     conclusion: '不通过',
     deviceId: 'F002',
+    requiresManualEvidence: true,
   },
   {
     file: '63bb2c36627c4e7efdfa6cf7a85bddec.mp4',
@@ -86,7 +89,28 @@ test('分析器报告真实能力状态', () => {
   assert.equal(status.supportsDisplayOcr, true);
   assert.equal(status.supportsArbitraryVideoOcr, true);
   assert.equal(status.engine, 'local-display-ocr');
+  assert.equal(status.supportsSpeechKeywords, true);
+  assert.equal(status.speech.engine, 'whisper.cpp');
+  assert.equal(status.speech.audioPolicy.includes('deleted'), true);
   assert.equal(status.unsupportedVideoBehavior.includes('人工处理'), true);
+  assert.equal(status.supportsMediaTranscoding, true);
+  assert.equal(status.maxVideoBytes, 1024 ** 3);
+});
+
+test('视频大小上限为 1GB 且非标准编码进入转码', () => {
+  assert.equal(MAX_VIDEO_BYTES, 1024 ** 3);
+  assert.equal(mediaNeedsTranscode(
+    'phone.mp4',
+    { videoCodec: 'h264', audioCodec: 'aac' },
+  ), false);
+  assert.equal(mediaNeedsTranscode(
+    'phone.mov',
+    { videoCodec: 'hevc', audioCodec: 'aac' },
+  ), true);
+  assert.equal(mediaNeedsTranscode(
+    'camera.mkv',
+    { videoCodec: 'vp9', audioCodec: 'opus' },
+  ), true);
 });
 
 test('人员卡支持系统允许的字母、数字与短横线账号', () => {
@@ -132,8 +156,97 @@ test('显示区候选优先保留已验证的默认固定机位', () => {
   assert.equal(ranked[0].prior, true);
 });
 
+test('显示区识别效果相同时优先选择更紧凑的完整数字框', () => {
+  const ranked = rankDisplayCandidates([
+    {
+      region: { x: 0.04, y: 0.58, width: 0.92, height: 0.16 },
+      prior: false,
+      matches: 2,
+      pointCount: 1,
+      deviceCount: 1,
+      averageError: 0.000575,
+      confidence: 0.988,
+    },
+    {
+      region: { x: 0.04, y: 0.62, width: 0.76, height: 0.12 },
+      prior: false,
+      matches: 2,
+      pointCount: 1,
+      deviceCount: 1,
+      averageError: 0.000575,
+      confidence: 0.988,
+    },
+  ]);
+  assert.equal(ranked[0].region.y, 0.62);
+  assert.equal(ranked[0].region.height, 0.12);
+});
+
+test('默认固定机位明显裁字时让位给误差和置信度更好的完整屏框', () => {
+  const ranked = rankDisplayCandidates([
+    {
+      region: { x: 0.1195, y: 0.651, width: 0.7537, height: 0.1198 },
+      prior: true,
+      matches: 2,
+      pointCount: 2,
+      deviceCount: 1,
+      averageError: 0.0000355,
+      confidence: 0.944
+    },
+    {
+      region: { x: 0.04, y: 0.58, width: 0.84, height: 0.16 },
+      prior: false,
+      matches: 2,
+      pointCount: 2,
+      deviceCount: 1,
+      averageError: 0.000012,
+      confidence: 0.975
+    }
+  ]);
+  assert.equal(ranked[0].prior, false);
+  assert.equal(ranked[0].region.y, 0.58);
+});
+
+test('ASR 不可用不阻断视觉分析、判定和记录结果', {
+  timeout: 180_000,
+}, async (t) => {
+  const sample = samples[0];
+  const filePath = join(sampleDirectory, sample.file);
+  if (!existsSync(filePath)) {
+    t.skip('客户样例视频未随测试工作区提供');
+    return;
+  }
+  const temp = mkdtempSync(join(tmpdir(), 'tianping-asr-optional-'));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const result = await analyzeVideo({
+    filePath,
+    sha256: 'E'.repeat(64),
+    startedAt: '2026-09-28 08:30',
+    uploadedBy: 'U001',
+    devices,
+    allowInferredDeviceForRegression: true,
+    expectedDeviceId: sample.deviceId,
+    recordId: 'TEST-ASR-OPTIONAL',
+    config: {
+      rootDir: join(temp, 'no-asr'),
+      dataDir: temp,
+      screenshotDir: join(temp, 'screenshots'),
+      analysisTimeoutMs: 90_000,
+    },
+  });
+  assert.equal(result.speech.state, 'unavailable');
+  assert.equal(result.readouts.length, 9);
+  const device = devices.find((candidate) => candidate.id === result.deviceId);
+  const evaluation = evaluateRecord({
+    readouts: result.readouts,
+    rangeSwitch: result.rangeSwitch,
+  }, device, device.tol);
+  assert.equal(evaluation.conclusion, sample.conclusion);
+});
+
 for (const sample of samples) {
-  test(`真实 OCR 分析 ${sample.file} 得到 ${sample.conclusion}`, {
+  test(sample.requiresManualEvidence
+    ? `真实 OCR 分析 ${sample.file} 证据不足时进入人工处理`
+    : `真实 OCR 分析 ${sample.file} 得到 ${sample.conclusion}`, {
     timeout: 180_000,
   }, async (t) => {
     const filePath = join(sampleDirectory, sample.file);
@@ -143,21 +256,46 @@ for (const sample of samples) {
     }
     const temp = mkdtempSync(join(tmpdir(), 'tianping-analysis-'));
     t.after(() => rmSync(temp, { recursive: true, force: true }));
-    const result = await analyzeVideo({
+    const analysisContext = {
       filePath,
       sha256: 'F'.repeat(64),
       startedAt: '2026-09-28 08:30',
       uploadedBy: 'U001',
       devices,
+      allowInferredDeviceForRegression: true,
+      expectedDeviceId: sample.deviceId,
       recordId: `TEST-${sample.deviceId}`,
       config: {
         dataDir: temp,
         screenshotDir: join(temp, 'screenshots'),
         analysisTimeoutMs: 90_000,
       },
-    });
+    };
+    if (sample.requiresManualEvidence) {
+      await assert.rejects(
+        analyzeVideo(analysisContext),
+        (error) => error instanceof AnalyzerError
+          && error.code === 'E_DISPLAY_OCR_FAILED'
+          && error.status === '待人工处理',
+      );
+      return;
+    }
+    const result = await analyzeVideo(analysisContext);
     assert.equal(result.deviceId, sample.deviceId);
     assert.equal(result.readouts.length, 9);
+    assert.equal(result.speech.engine, 'whisper.cpp');
+    if (getAnalyzerStatus().speech.available) {
+      assert.ok(
+        ['completed', 'partial', 'skipped', 'no-speech'].includes(result.speech.state),
+        `内置 ASR 不应失败：${result.speech.state}`,
+      );
+      if (result.speech.state === 'completed') {
+        assert.ok(
+          result.speech.transcript.some((segment) => Number.isFinite(segment.confidence)),
+          '完整 ASR JSON 应保留真实 token 置信度',
+        );
+      }
+    }
     assert.deepEqual(
       result.recognition.segments.map((segment) => segment.point),
       [0, 0, 0, 1, 1, 1, 2, 2, 2],
@@ -226,6 +364,32 @@ for (const sample of samples) {
   });
 }
 
+test('正式分析必须明确识别已登记设备卡', {
+  timeout: 60_000,
+}, async (t) => {
+  const sample = samples[0];
+  const filePath = join(sampleDirectory, sample.file);
+  if (!existsSync(filePath)) {
+    t.skip('客户样例视频未随测试工作区提供');
+    return;
+  }
+  await assert.rejects(
+    analyzeVideo({
+      filePath,
+      sha256: 'D'.repeat(64),
+      startedAt: '2026-09-28 08:30',
+      uploadedBy: 'U001',
+      devices,
+      config: {
+        analysisTimeoutMs: 90_000,
+      },
+    }),
+    (error) => error instanceof AnalyzerError
+      && error.code === 'E_DEVICE_CARD_REQUIRED'
+      && error.status === '待人工处理',
+  );
+});
+
 test('显示屏 ROI 无有效读数时不会被伪装成自动识别成功', {
   timeout: 60_000,
 }, async (t) => {
@@ -242,6 +406,7 @@ test('显示屏 ROI 无有效读数时不会被伪装成自动识别成功', {
       startedAt: '2026-09-28 08:30',
       uploadedBy: 'U001',
       devices,
+      allowInferredDeviceForRegression: true,
       config: {
         analysisTimeoutMs: 90_000,
         displayRegion: {

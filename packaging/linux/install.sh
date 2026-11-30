@@ -167,7 +167,10 @@ elif [ "$SYSTEM_MODE" -eq 0 ] && command -v systemctl >/dev/null 2>&1 \
   && systemctl --user show-environment >/dev/null 2>&1; then
   SERVICE_MODE=systemd-user
 fi
-case "$INSTALL_DIR $DATA_DIR" in
+case "$INSTALL_DIR" in
+  *[[:space:]]*) SERVICE_MODE=manual ;;
+esac
+case "$DATA_DIR" in
   *[[:space:]]*) SERVICE_MODE=manual ;;
 esac
 
@@ -186,6 +189,12 @@ chmod -R u+rwX,go+rX,go-w "$stage"
 chmod 755 "$stage/runtime/node" "$stage/runtime/bin/ffmpeg" \
   "$stage/runtime/bin/ffprobe" "$stage/control/service.sh" \
   "$stage/control/uninstall.sh"
+for asr_binary in "$stage/app/asr/bin/whisper-cli" \
+  "$stage/app/asr/bin/linux/whisper-cli"; do
+  if [ -f "$asr_binary" ]; then
+    chmod 755 "$asr_binary"
+  fi
+done
 
 if [ "$SERVICE_MODE" = "systemd-user" ] || [ "$SERVICE_MODE" = "systemd-system" ]; then
   unit_file="$stage/tianping-video-verification.service"
@@ -210,6 +219,10 @@ if [ "$SERVICE_MODE" = "systemd-user" ] || [ "$SERVICE_MODE" = "systemd-system" 
     echo "Environment=FFMPEG_PATH=$INSTALL_DIR/runtime/bin/ffmpeg"
     echo "Environment=FFPROBE_PATH=$INSTALL_DIR/runtime/bin/ffprobe"
     echo "Environment=PDF_FONT_PATH=$INSTALL_DIR/runtime/fonts/NotoSansCJKsc-VF.ttf"
+    echo "Environment=ASR_ENABLED=true"
+    echo "Environment=ASR_BINARY_PATH=$INSTALL_DIR/app/asr/bin/linux/whisper-cli"
+    echo "Environment=ASR_MODEL_PATH=$INSTALL_DIR/app/asr/models/ggml-base-q5_1.bin"
+    echo "Environment=ASR_VAD_MODEL_PATH=$INSTALL_DIR/app/asr/models/ggml-silero-v6.2.0.bin"
     echo "ExecStart=$INSTALL_DIR/runtime/node $INSTALL_DIR/app/server.js"
     echo 'Restart=on-failure'
     echo 'RestartSec=3'

@@ -33,6 +33,7 @@ VersionInfoCopyright=Copyright (c) 2026 WoodenP1ckaxe
 DefaultDirName={localappdata}\Programs\TianpingVideoVerification
 DefaultGroupName=天平校验视频分析系统
 DisableProgramGroupPage=yes
+DisableDirPage=no
 DisableWelcomePage=no
 AllowNoIcons=yes
 PrivilegesRequired=lowest
@@ -60,15 +61,25 @@ ChangesEnvironment=no
 [Languages]
 Name: "chs"; MessagesFile: "{#ChineseLanguageFile}"
 
+[Types]
+Name: "default"; Description: "默认安装（推荐，局域网可用）"
+Name: "custom"; Description: "自定义安装"; Flags: iscustom
+
+[Components]
+Name: "core"; Description: "主程序、运行环境和管理面板（必需）"; Types: default custom; Flags: fixed
+Name: "asr"; Description: "本地离线语音识别模型与运行库"; Types: default custom
+Name: "docs"; Description: "用户手册与交付文档"; Types: default custom
+
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务："; Flags: unchecked
-Name: "autostart"; Description: "登录 Windows 后自动启动本系统"; GroupDescription: "附加任务："
+Name: "autostart"; Description: "登录 Windows 后自动启动局域网服务"; GroupDescription: "附加任务："; Flags: checkedonce
 
 [Files]
-Source: "{#PayloadRoot}\app\*"; DestDir: "{app}\app"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "{#PayloadRoot}\runtime\*"; DestDir: "{app}\runtime"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "{#PayloadRoot}\control\*"; DestDir: "{app}\control"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "{#PayloadRoot}\docs\*"; DestDir: "{app}\docs"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#PayloadRoot}\app\*"; DestDir: "{app}\app"; Excludes: "asr,asr\*"; Components: core; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#PayloadRoot}\app\asr\*"; DestDir: "{app}\app\asr"; Components: asr; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#PayloadRoot}\runtime\*"; DestDir: "{app}\runtime"; Components: core; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#PayloadRoot}\control\*"; DestDir: "{app}\control"; Components: core; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#PayloadRoot}\docs\*"; DestDir: "{app}\docs"; Components: docs; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#PayloadRoot}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]

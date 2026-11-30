@@ -328,7 +328,7 @@ export function evaluateRecord(record, device, tolerancePercent) {
         reasons,
         'UNSTABLE',
         '读数不稳定',
-        `${item.key} 在连续不少于 3 秒的区间内未找到变化不超过 1 个分度值 d 的稳定平台段`,
+        `${item.key} 在连续不少于 2 秒的区间内未找到变化不超过 1 个分度值 d 的稳定平台段`,
       );
     }
   });

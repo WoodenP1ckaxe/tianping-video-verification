@@ -9,6 +9,7 @@ tests
 docs
 verification
 node_modules
+asr
 *.log
 *.db
 *.mp4

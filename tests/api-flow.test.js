@@ -170,6 +170,7 @@ test('真实上传 API 与契约分析器完成提交、复核与 PDF 导出', {
     host: '127.0.0.1',
     dataDir: temporary,
     initialPassword: 'Tp123456',
+    seedDemoData: true,
     workerIntervalMs: 60,
     analyzer
   });
@@ -315,7 +316,9 @@ test('真实上传 API 与契约分析器完成提交、复核与 PDF 导出', {
     && readout.bbox?.width > 0
     && readout.ocr?.method
   )));
-  assert.equal('speech' in detail.record, false);
+  assert.equal(detail.record.speech.engine, 'not-analyzed');
+  assert.ok(['not-analyzed', 'unavailable', 'no-audio', 'no-speech', 'completed', 'partial', 'failed']
+    .includes(detail.record.speech.state));
   for (const field of ['cleanliness', 'level', 'internalCal']) {
     const fieldResponse = await inspector.request(`/api/records/${task.recordId}`, {
       method: 'PATCH',

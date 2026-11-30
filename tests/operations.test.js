@@ -25,11 +25,15 @@ test('Docker 运行配置包含媒体、字体、健康检查和非 root 用户'
   const compose = readFileSync(join(root, 'docker-compose.yml'), 'utf8');
   assert.match(dockerfile, /FROM node:24/);
   assert.match(dockerfile, /ffmpeg/);
-  assert.match(dockerfile, /fonts-noto-cjk/);
+  assert.match(dockerfile, /fetch-release-assets\.mjs --fonts/);
+  assert.match(dockerfile, /NotoSansCJKsc-VF\.ttf/);
   assert.match(dockerfile, /HEALTHCHECK/);
+  assert.match(dockerfile, /prepare-asr-assets\.mjs --platform linux/);
   assert.match(dockerfile, /USER node/);
   assert.match(compose, /read_only: true/);
   assert.match(compose, /no-new-privileges:true/);
+  assert.match(compose, /ASR_MODEL_PATH:/);
+  assert.doesNotMatch(compose, /\.\/asr:\/app\/asr/);
 });
 
 test('SQLite 备份生成一致性快照并通过完整性验证', () => {
@@ -126,7 +130,8 @@ test('运行状态按在用天平每日一次和平均视频大小预估剩余�
   const temporary = mkdtempSync(join(tmpdir(), 'tianping-storage-'));
   const { db } = openDatabase({
     dataDir: temporary,
-    initialPassword: 'Tp123456'
+    initialPassword: 'Tp123456',
+    seedDemoData: true
   });
   t.after(() => {
     db.close();

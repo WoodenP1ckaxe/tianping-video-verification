@@ -5,6 +5,7 @@ import { mkdir, rename, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { ASR_ASSETS, ASR_ASSET_NAMES } from './asr-assets.js';
 
 const root = resolve(import.meta.dirname, '..');
 const cache = resolve(
@@ -61,12 +62,16 @@ const assets = [
     name: 'OFL.txt',
     url: 'https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/LICENSE',
     sha256: '6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2'
-  }
+  },
+  ...ASR_ASSETS
 ];
 const fontOnly = process.argv.includes('--fonts');
+const asrOnly = process.argv.includes('--asr');
 const selectedAssets = fontOnly
   ? assets.filter((asset) => ['NotoSansCJKsc-VF.ttf', 'OFL.txt'].includes(asset.name))
-  : assets;
+  : asrOnly
+    ? assets.filter((asset) => ASR_ASSET_NAMES.includes(asset.name))
+    : assets;
 
 async function digest(path) {
   const { createHash } = await import('node:crypto');
@@ -89,23 +94,34 @@ async function download(asset) {
     if (error?.code !== 'ENOENT') throw error;
   }
 
-  console.log(`下载 ${asset.url}`);
-  const response = await fetch(asset.url, { redirect: 'follow' });
-  if (!response.ok || !response.body) {
-    throw new Error(`下载失败 ${response.status} ${asset.url}`);
-  }
-  try {
-    await pipeline(Readable.fromWeb(response.body), createWriteStream(partial));
-    const hash = await digest(partial);
-    if (asset.sha256 && hash.toLowerCase() !== asset.sha256.toLowerCase()) {
-      throw new Error(`${asset.name} SHA256 不匹配：${hash}`);
+  const urls = [asset.url, ...(asset.fallbackUrls || [])].filter(Boolean);
+  let lastError = null;
+  for (const url of urls) {
+    console.log(`下载 ${url}`);
+    try {
+      const response = await fetch(url, {
+        redirect: 'follow',
+        signal: AbortSignal.timeout(120_000),
+      });
+      if (!response.ok || !response.body) {
+        throw new Error(`下载失败 ${response.status} ${url}`);
+      }
+      await pipeline(Readable.fromWeb(response.body), createWriteStream(partial));
+      const hash = await digest(partial);
+      if (asset.sha256 && hash.toLowerCase() !== asset.sha256.toLowerCase()) {
+        throw new Error(`${asset.name} SHA256 不匹配：${hash}`);
+      }
+      await rename(partial, target);
+      console.log(`完成 ${asset.name}  ${hash}`);
+      return target;
+    } catch (error) {
+      lastError = error;
+      console.warn(`下载源失败，准备重试：${error.message}`);
+    } finally {
+      await rm(partial, { force: true });
     }
-    await rename(partial, target);
-    console.log(`完成 ${asset.name}  ${hash}`);
-    return target;
-  } finally {
-    await rm(partial, { force: true });
   }
+  throw lastError || new Error(`无法下载 ${asset.name}`);
 }
 
 await mkdir(cache, { recursive: true });

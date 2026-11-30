@@ -59,7 +59,8 @@ function setup(t) {
   const temporary = mkdtempSync(join(tmpdir(), 'tianping-identity-'));
   const { db } = openDatabase({
     dataDir: temporary,
-    initialPassword: 'Tp123456'
+    initialPassword: 'Tp123456',
+    seedDemoData: true
   });
   Object.defineProperty(db, 'path', { value: temporary });
   const queue = new AnalysisQueue({

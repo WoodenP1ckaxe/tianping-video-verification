@@ -34,6 +34,11 @@ function envPositiveInteger(name, fallback) {
   return Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }
 
+function envNumber(name, fallback) {
+  const value = Number(process.env[name] ?? fallback);
+  return Number.isFinite(value) ? value : fallback;
+}
+
 function envDisplayRegion(value) {
   if (!value) return null;
   const parts = String(value).split(',').map(Number);
@@ -66,11 +71,36 @@ export function loadConfig(overrides = {}) {
     initialPassword: initialPassword === null || initialPassword === ''
       ? null
       : String(initialPassword),
+    seedDemoData: overrides.seedDemoData
+      ?? envBoolean('SEED_DEMO_DATA', false),
     secureCookie: overrides.secureCookie
       ?? envBoolean('SESSION_SECURE', envBoolean('SECURE_COOKIE', false)),
     trustProxy: overrides.trustProxy ?? process.env.TRUST_PROXY ?? '',
     ffprobePath: overrides.ffprobePath || process.env.FFPROBE_PATH || 'ffprobe',
     ffmpegPath: overrides.ffmpegPath || process.env.FFMPEG_PATH || 'ffmpeg',
+    asrEnabled: overrides.asrEnabled ?? envBoolean('ASR_ENABLED', true),
+    asrBinaryPath: overrides.asrBinaryPath
+      ?? process.env.ASR_BINARY_PATH
+      ?? '',
+    asrModelPath: overrides.asrModelPath
+      ?? process.env.ASR_MODEL_PATH
+      ?? '',
+    asrVadModelPath: overrides.asrVadModelPath
+      ?? process.env.ASR_VAD_MODEL_PATH
+      ?? '',
+    asrLanguage: overrides.asrLanguage
+      ?? process.env.ASR_LANGUAGE
+      ?? 'zh',
+    asrThreads: overrides.asrThreads
+      ?? envPositiveInteger('ASR_THREADS', 2),
+    asrTimeoutMs: overrides.asrTimeoutMs
+      ?? envPositiveInteger('ASR_TIMEOUT_MS', 10 * 60_000),
+    asrMinConfidence: overrides.asrMinConfidence
+      ?? envNumber('ASR_MIN_CONFIDENCE', 0.8),
+    asrVadThreshold: overrides.asrVadThreshold
+      ?? envNumber('ASR_VAD_THRESHOLD', 0.5),
+    asrSequenceMatchSeconds: overrides.asrSequenceMatchSeconds
+      ?? envPositiveInteger('ASR_SEQUENCE_MATCH_SECONDS', 20),
     // Retained for deployment compatibility. Preview rendering is built in
     // and no longer invokes Poppler or another host-level executable.
     pdftoppmPath: overrides.pdftoppmPath || process.env.PDFTOPPM_PATH || '',
@@ -87,6 +117,10 @@ export function loadConfig(overrides = {}) {
       ?? envPositiveInteger('MAX_ACTIVE_UPLOADS_GLOBAL', 10),
     maxTempUploadBytes: overrides.maxTempUploadBytes
       ?? envPositiveInteger('MAX_TEMP_UPLOAD_BYTES', 2 * 1024 ** 3),
+    maxVideoBytes: overrides.maxVideoBytes
+      ?? envPositiveInteger('MAX_VIDEO_BYTES', 1024 ** 3),
+    transcodeTimeoutMs: overrides.transcodeTimeoutMs
+      ?? envPositiveInteger('TRANSCODE_TIMEOUT_MS', 30 * 60_000),
     uploadSessionTtlMinutes: overrides.uploadSessionTtlMinutes
       ?? envPositiveInteger('UPLOAD_SESSION_TTL_MINUTES', 120),
     minFreeDiskBytes: overrides.minFreeDiskBytes

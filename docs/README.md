@@ -11,9 +11,11 @@
 | [USER_GUIDE.md](USER_GUIDE.md) | 管理员、检验人员、复核确认人员操作说明；系统内亦可直接下载/打印标准操作流程 PDF |
 | [DATABASE_DICTIONARY.md](DATABASE_DICTIONARY.md) | 数据库表、关键字段与状态约束 |
 | [BACKUP_RESTORE.md](BACKUP_RESTORE.md) | 每日备份、手动备份、恢复演练 |
-| [ACCEPTANCE_TRACE.md](ACCEPTANCE_TRACE.md) | 26 条验收用例与需求追溯 |
+| [ACCEPTANCE_TRACE.md](ACCEPTANCE_TRACE.md) | 27 条验收用例与需求追溯 |
 | [TEST_REPORT.md](TEST_REPORT.md) | 自动化测试与本机验收记录 |
 | [RECOGNITION_ADAPTER.md](RECOGNITION_ADAPTER.md) | 本地 OCR、二维码同屏检测与验收边界 |
+| [ASR.md](ASR.md) | 本地低占用语音关键词识别、离线资产、配置与准确率验收 |
+| [ASR_AUDIO_AUDIT_2026-11-22.md](ASR_AUDIO_AUDIT_2026-11-22.md) | 三段客户样例的真实音频识别诊断与辅助能力边界 |
 | [PRODUCT_DECISIONS.md](PRODUCT_DECISIONS.md) | 当前 ASR 范围与登录保护决策 |
 
 项目运行前请先阅读部署文档。浏览器入口默认是

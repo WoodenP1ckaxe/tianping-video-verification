@@ -31,7 +31,9 @@
 | 时间 | 可访问内网 NTP；时区 `Asia/Shanghai` |
 
 正式安装包已内置 Node.js 24、FFmpeg/FFprobe、中文字体和 PDFium。使用原生
-安装包或 Docker 时均无需在宿主机安装 Node.js、FFmpeg 或 Poppler。
+安装包或 Docker 时均无需在宿主机安装 Node.js、FFmpeg、Poppler、`whisper-cli`
+或 ASR 模型。ASR 运行库、量化和许可证已随安装包/镜像内置，固定版本见
+[ASR.md](ASR.md)。
 
 ## 3. 首次部署
 
@@ -69,7 +71,7 @@ curl http://127.0.0.1:8080/healthz
 
 响应中的 `status` 应为 `ok`。健康检查同时验证数据库、FFmpeg/FFprobe、PDF 字体、
 内置 PDFium 预览和串行队列；任一组件缺失时返回 503。Docker 镜像内健康检查每
-30 秒执行一次。
+30 秒执行一次。ASR 是辅助能力，其不可用状态会显示在系统状态页，但不使健康检查失败。
 
 ### 3.2 离线部署
 
@@ -99,14 +101,27 @@ sudo chown -R 1000:1000 data backups
 | `DATA_DIR` | `/app/data` | 数据库、视频、截图、导出件根目录 |
 | `FFPROBE_PATH` | 自动查找 | FFprobe 绝对路径 |
 | `FFMPEG_PATH` | 自动查找 | FFmpeg 绝对路径 |
+| `ASR_ENABLED` | `true` | 启用本地离线语音关键词适配器 |
+| `ASR_BINARY_PATH` | 内置路径 | 包内 `whisper-cli` 路径；Compose 默认 `/app/asr/bin/linux/whisper-cli` |
+| `ASR_MODEL_PATH` | 内置路径 | 包内 `ggml-base-q5_1.bin` 路径 |
+| `ASR_VAD_MODEL_PATH` | 内置路径 | 包内 `ggml-silero-v6.2.0.bin` 路径 |
+| `ASR_LANGUAGE` | `zh` | 语音模型语言 |
+| `ASR_THREADS` | `2` | ASR CPU 线程数；弱性能机器建议 1~2 |
+| `ASR_TIMEOUT_MS` | `600000` | 单段 ASR 子进程超时（10 分钟） |
+| `ASR_MIN_CONFIDENCE` | `0.8` | 低于阈值的关键词候选标记待核对 |
+| `ASR_VAD_THRESHOLD` | `0.5` | Silero 语音概率阈值；与录音绝对响度无关 |
+| `ASR_SEQUENCE_MATCH_SECONDS` | `20` | 语音编号与稳定读数段的最大时间匹配距离 |
 | `PDF_FONT_PATH` | 自动查找 | 中文 PDF 字体；镜像默认 Noto Sans CJK |
 | `PDFTOPPM_PATH` | 空 | 历史兼容项；当前 PDF 预览使用内置 PDFium，不再调用 Poppler |
 | `SECURE_COOKIE` | `false` | HTTPS 部署时设为 `true` |
 | `INITIAL_PASSWORD` | 无 | 新库初始化口令；Compose 启动时强制要求，不提供固定默认值 |
+| `SEED_DEMO_DATA` | `false` | 仅开发/演示空库可设为 `true`；正式环境不得启用 |
 | `TRUST_PROXY` | 空 | 可信反向代理 IP 或 IPv4 CIDR，多个用逗号分隔；为空时忽略 `X-Forwarded-For` |
 | `MAX_ACTIVE_UPLOADS_PER_USER` | `3` | 单个账号未完成上传会话上限 |
 | `MAX_ACTIVE_UPLOADS_GLOBAL` | `10` | 全系统未完成上传会话上限 |
 | `MAX_TEMP_UPLOAD_BYTES` | `2147483648` | 未完成上传声明的临时空间上限（2GB） |
+| `MAX_VIDEO_BYTES` | `1073741824` | 单个源视频上限（1GB） |
+| `TRANSCODE_TIMEOUT_MS` | `1800000` | 非兼容视频转码超时（30 分钟） |
 | `UPLOAD_SESSION_TTL_MINUTES` | `120` | 未继续上传的临时会话清理时限 |
 | `MIN_FREE_DISK_BYTES` | `536870912` | 接受新上传前必须保留的最小磁盘空间（512MB） |
 | `ANALYSIS_INTERVAL_MS` | `600` | 串行分析队列轮询间隔，通常无需调整 |
@@ -153,6 +168,7 @@ SECURE_COOKIE=true
 - `data/` 总量与增长速度；
 - SQLite 文件和 WAL 文件大小；
 - 分析队列长度、平均耗时和失败次数；
+- Silero 语音检测结果、模型失败次数、峰值内存和队列积压；
 - 最近一次自动备份状态；
 - NTP 同步状态。
 
@@ -175,6 +191,8 @@ SECURE_COOKIE=true
 | PDF 导出提示字体不可用 | 容器是否安装 `fonts-noto-cjk`；`PDF_FONT_PATH` 是否有效 |
 | PDF 预览提示组件缺失 | 重新安装完整安装包；确认 `@hyzyla/pdfium` 与 WASM 文件未被安全软件隔离 |
 | 任务提示媒体工具缺失 | 容器是否安装 `ffmpeg`；`FFPROBE_PATH` 是否有效 |
+| ASR 显示未就绪 | 安装包/镜像是否完整；`ASR_BINARY_PATH`、`ASR_MODEL_PATH` 是否指向内置 `/app/asr` 或安装目录下文件；Linux 文件执行权限 |
+| ASR 标签“待核对” | 检查录音距离、环境噪声、模型置信度和语音编号与稳定段的冲突；由检验人员现场确认 |
 | 任务一直排队 | 系统状态页；分析服务是否只有一个消费者；查看运行日志 |
 | 待人工处理 | 显示屏 ROI 不正确、OCR 未得到有效示值、二维码无法匹配或音频模型不可用；不是“判定不通过” |
 | 登录后立即失效 | 系统时间、Cookie 域名、`SECURE_COOKIE` 与 HTTP/HTTPS 是否匹配 |

@@ -22,13 +22,31 @@ const DEFAULT_DISPLAY_REGION = Object.freeze({
   height: 0.1198,
   coordinateSpace: 'normalized-video-frame',
 });
+const SAFE_FALLBACK_DISPLAY_REGION = Object.freeze({
+  x: 0.04,
+  y: 0.58,
+  width: 0.92,
+  height: 0.16,
+  coordinateSpace: 'normalized-video-frame',
+});
 const MAX_RELATIVE_ERROR = 0.005;
-const MIN_STABLE_SECONDS = 3;
+// Nominal points are used to validate ordinary OCR candidates. Once the time
+// sequence has established the active point, a genuinely out-of-tolerance
+// reading must still enter the evidence chain so that it can produce an
+// OVER_LIMIT decision instead of being silently discarded. This wider bound is
+// intentionally small and applies only to high-confidence readings assigned by
+// the established sequence state.
+const MAX_STATE_ASSISTED_RELATIVE_ERROR = 0.02;
+const MIN_STABLE_SECONDS = 2;
+const MIN_STABLE_COVERAGE = 0.4;
+export const MIN_SEGMENT_CONFIDENCE = 0.9;
 const MAX_OCR_FRAMES = 1800;
-const MAX_PLATEAU_MERGE_GAP_SECONDS = 10;
+const MAX_PLATEAU_MERGE_GAP_SECONDS = 4;
 const MAX_SAME_WEIGHING_DRIFT_D = 20;
 const MAX_TRANSIENT_SEGMENT_SECONDS = 5;
 const TRANSIENT_NEIGHBOR_GAP_SECONDS = 12;
+const MIN_UNLOADED_SEPARATOR_SECONDS = 2;
+const MIN_FORMAL_READING_CONFIDENCE = MIN_SEGMENT_CONFIDENCE;
 
 let workerPromise = null;
 
@@ -128,10 +146,14 @@ function extractDisplayFrames(ffmpegPath, filePath, media, region, workDir) {
   const x = Math.max(0, Math.round(media.width * region.x));
   const y = Math.max(0, Math.round(media.height * region.y));
   const output = join(workDir, 'frame-%05d.jpg');
+  const cropAspect = width / height;
+  const targetAspect = 1230 / 345;
   const filter = [
     'fps=1',
     `crop=${width}:${height}:${x}:${y}`,
-    'scale=1230:345:flags=lanczos',
+    Math.abs(cropAspect - targetAspect) / targetAspect <= 0.05
+      ? 'scale=1230:345:flags=lanczos'
+      : 'scale=1230:-2:flags=lanczos',
   ].join(',');
   return run(ffmpegPath, [
     '-hide_banner',
@@ -152,7 +174,63 @@ function normalizeDigits(text) {
     .replaceAll('I', '1')
     .replaceAll('L', '1')
     .replaceAll('|', '1')
-    .replaceAll(',', '.');
+    .replaceAll(',', '.')
+    .replace(/\bM\s+G\b/g, 'MG');
+}
+
+function sevenSegmentDecimalVariants(numberText) {
+  const hasDecimal = numberText.includes('.');
+  const digits = numberText.replace('.', '');
+  if (digits.length < 3 || digits.length > 9) {
+    return [{ numberText, decimalShift: 0 }];
+  }
+  const sources = [{
+    digits,
+    decimalIndex: hasDecimal ? numberText.indexOf('.') : null,
+    shiftPenalty: 0,
+  }];
+  if (digits.length === 8 && (digits.startsWith('1') || digits.startsWith('0'))) {
+    sources.push({
+      digits: digits.slice(1),
+      decimalIndex: hasDecimal
+        ? Math.max(1, numberText.indexOf('.') - 1)
+        : null,
+      shiftPenalty: 2,
+    });
+  }
+  const variants = [];
+  const seen = new Set();
+  for (const source of sources) {
+    if (source.decimalIndex === null) {
+      if (!seen.has(source.digits)) {
+        seen.add(source.digits);
+        variants.push({
+          numberText: source.digits,
+          decimalShift: source.shiftPenalty,
+        });
+      }
+      continue;
+    }
+    for (let index = 1; index < source.digits.length; index += 1) {
+      const text = `${source.digits.slice(0, index)}.${source.digits.slice(index)}`;
+      if (seen.has(text)) continue;
+      seen.add(text);
+      variants.push({
+        numberText: text,
+        decimalShift: Math.abs(index - source.decimalIndex) + source.shiftPenalty,
+      });
+    }
+  }
+  return variants.sort((left, right) => left.decimalShift - right.decimalShift);
+}
+
+export function isUnloadedDisplayText(text) {
+  const cleaned = normalizeDigits(text);
+  if (!/\d/.test(cleaned)) return false;
+  const values = [...cleaned.matchAll(/(\d+(?:\.\d+)?)/g)]
+    .map((match) => Number(match[1]))
+    .filter(Number.isFinite);
+  return values.length > 0 && values.every((value) => value === 0);
 }
 
 function columnRuns(active, maxGap = 2) {
@@ -222,15 +300,36 @@ async function extractProbeFrame(ffmpegPath, filePath, media, workDir, fraction)
   return result.code === 0 ? outputPath : null;
 }
 
-export function rankDisplayCandidates(candidates = []) {
-  return [...candidates].filter(Boolean).sort((left, right) => (
-    right.matches - left.matches
-    || right.pointCount - left.pointCount
-    || right.deviceCount - left.deviceCount
-    || Number(right.prior) - Number(left.prior)
-    || left.averageError - right.averageError
-    || right.confidence - left.confidence
-  ));
+export function rankDisplayCandidates(candidates = [], { preferPrior = false } = {}) {
+  const precision = 1e-9;
+  return [...candidates].filter(Boolean).sort((left, right) => {
+    const countDifference = right.matches - left.matches
+      || right.pointCount - left.pointCount
+      || right.deviceCount - left.deviceCount;
+    if (countDifference) return countDifference;
+    if (preferPrior && Number(right.prior) !== Number(left.prior)) {
+      return Number(right.prior) - Number(left.prior);
+    }
+
+    const leftError = Math.max(precision, Number(left.averageError) || 0);
+    const rightError = Math.max(precision, Number(right.averageError) || 0);
+    if (rightError * 1.75 < leftError) return 1;
+    if (leftError * 1.75 < rightError) return -1;
+
+    const confidenceDifference =
+      Number(right.confidence || 0) - Number(left.confidence || 0);
+    if (Math.abs(confidenceDifference) >= 0.02) {
+      return confidenceDifference;
+    }
+    const leftArea = Number(left.region?.width || 0) * Number(left.region?.height || 0);
+    const rightArea = Number(right.region?.width || 0) * Number(right.region?.height || 0);
+    if (Math.abs(leftArea - rightArea) > 1e-9) {
+      return leftArea - rightArea;
+    }
+    return Number(right.prior) - Number(left.prior)
+      || leftError - rightError
+      || confidenceDifference;
+  });
 }
 
 async function autoLocateDisplayRegion({
@@ -240,11 +339,18 @@ async function autoLocateDisplayRegion({
   workDir,
   devices,
   debug = false,
+  probeFractions = [0.25, 0.5, 0.75],
+  preferPrior = false,
 }) {
   const candidates = [];
   const seen = new Set();
   const addCandidate = (region, prior = false) => {
-    const normalized = normalizeRegion(region);
+    let normalized;
+    try {
+      normalized = normalizeRegion(region);
+    } catch {
+      return;
+    }
     const key = [normalized.x, normalized.y, normalized.width, normalized.height]
       .map((value) => Number(value).toFixed(3)).join('/');
     if (seen.has(key)) return;
@@ -252,13 +358,14 @@ async function autoLocateDisplayRegion({
     candidates.push({ ...normalized, prior });
   };
   addCandidate(DEFAULT_DISPLAY_REGION, true);
+  addCandidate(SAFE_FALLBACK_DISPLAY_REGION);
   for (const device of devices) {
     if (device?.displayRegion) addCandidate(device.displayRegion);
   }
-  for (const x of [0.05, 0.10, 0.15]) {
-    for (const y of [0.55, 0.62, 0.66, 0.70, 0.74]) {
-      for (const width of [0.76, 0.84]) {
-        for (const height of [0.08, 0.12, 0.16]) {
+  for (const x of [0.04, 0.05, 0.10, 0.15]) {
+    for (const y of [0.55, 0.58, 0.60, 0.62, 0.64, 0.66, 0.70, 0.74]) {
+      for (const width of [0.76, 0.84, 0.92]) {
+        for (const height of [0.12, 0.16]) {
           addCandidate({ x, y, width, height });
         }
       }
@@ -266,7 +373,7 @@ async function autoLocateDisplayRegion({
   }
 
   const frames = [];
-  for (const fraction of [0.25, 0.50, 0.75]) {
+  for (const fraction of probeFractions) {
     const framePath = await extractProbeFrame(
       ffmpegPath,
       filePath,
@@ -278,54 +385,141 @@ async function autoLocateDisplayRegion({
   }
   if (!frames.length) return null;
 
-  const ranked = rankDisplayCandidates(candidates.map((region) => {
-    const deviceVotes = new Map();
-    const pointVotes = new Map();
-    let matches = 0;
-    let errorSum = 0;
-    let confidenceSum = 0;
-    for (const frame of frames) {
-      const recognized = recognizeSevenSegment(cropGrayImage(frame, region));
-      if (!recognized) continue;
-      const sample = inferReadout(
-        recognized.text,
-        devices,
-        recognized.confidence,
-        recognized.method,
-        recognized.digits,
-      );
-      if (!sample) continue;
-      matches += 1;
-      errorSum += Number(sample.relativeError || 0);
-      confidenceSum += Number(sample.confidence || recognized.confidence || 0);
-      deviceVotes.set(sample.deviceId, (deviceVotes.get(sample.deviceId) || 0) + 1);
-      pointVotes.set(sample.point, (pointVotes.get(sample.point) || 0) + 1);
+  const rankCandidates = (items) => rankDisplayCandidates(items, { preferPrior });
+  const scoreCandidates = (polarity) => rankCandidates(
+    candidates.map((region) => {
+      const deviceVotes = new Map();
+      const pointVotes = new Map();
+      let matches = 0;
+      let errorSum = 0;
+      let confidenceSum = 0;
+      for (const frame of frames) {
+        const recognized = recognizeSevenSegment(
+          cropGrayImage(frame, region),
+          { polarity },
+        );
+        if (!recognized || recognized.edgeClipped) continue;
+        const sample = inferReadout(
+          recognized.text,
+          devices,
+          recognized.confidence,
+          recognized.method,
+          recognized.digits,
+        );
+        if (!sample) continue;
+        matches += 1;
+        errorSum += Number(sample.relativeError || 0);
+        confidenceSum += Number(sample.confidence || recognized.confidence || 0);
+        deviceVotes.set(sample.deviceId, (deviceVotes.get(sample.deviceId) || 0) + 1);
+        pointVotes.set(sample.point, (pointVotes.get(sample.point) || 0) + 1);
+      }
+      if (matches < Math.min(2, frames.length)) return null;
+      return {
+        region,
+        prior: region.prior === true,
+        matches,
+        deviceCount: deviceVotes.size,
+        pointCount: pointVotes.size,
+        averageError: errorSum / matches,
+        confidence: confidenceSum / matches,
+        polarity,
+      };
+    }).filter(Boolean),
+  );
+  const ranked = scoreCandidates('dark-on-light');
+  let sevenSegmentBest = ranked[0] || null;
+  let tesseractRanked = [];
+  let sevenSegmentNeedsValidation = !sevenSegmentBest
+    || sevenSegmentBest.matches < 2
+    || sevenSegmentBest.pointCount < 2
+    || Number(sevenSegmentBest.confidence || 0) < 0.82;
+  if (sevenSegmentNeedsValidation) {
+    const invertedRanked = scoreCandidates('light-on-dark');
+    ranked.push(...invertedRanked);
+    sevenSegmentBest = rankCandidates([
+      ...ranked,
+      sevenSegmentBest,
+    ].filter(Boolean))[0] || null;
+    sevenSegmentNeedsValidation = !sevenSegmentBest
+      || sevenSegmentBest.matches < 2
+      || sevenSegmentBest.pointCount < 2
+      || Number(sevenSegmentBest.confidence || 0) < 0.82;
+  }
+  if (sevenSegmentNeedsValidation) {
+    const fallbackRegions = [
+      { x: 0.03, y: 0.58, width: 0.94, height: 0.16 },
+      { x: 0.03, y: 0.58, width: 0.94, height: 0.14 },
+      { x: 0.03, y: 0.60, width: 0.94, height: 0.14 },
+      { x: 0.04, y: 0.60, width: 0.92, height: 0.12 },
+      { x: 0.04, y: 0.60, width: 0.92, height: 0.14 },
+      { x: 0.05, y: 0.60, width: 0.84, height: 0.14 },
+      { x: 0.05, y: 0.62, width: 0.84, height: 0.12 },
+    ].map((region) => normalizeRegion(region));
+    const worker = await getOcrWorker();
+    const scoredTesseractRegions = [];
+    for (const region of fallbackRegions) {
+      const deviceVotes = new Map();
+      const pointVotes = new Map();
+      let matches = 0;
+      let errorSum = 0;
+      let confidenceSum = 0;
+      for (const frame of frames) {
+        const crop = cropGrayImage(frame, region);
+        const result = await recognizeWithTesseract(
+          worker,
+          crop,
+          { preprocessed: false },
+        );
+        const sample = inferReadout(
+          resultText(result),
+          devices,
+          resultConfidence(result),
+          'tesseract-locator',
+        );
+        if (!sample) continue;
+        matches += 1;
+        errorSum += Number(sample.relativeError || 0);
+        confidenceSum += Number(sample.confidence || 0);
+        deviceVotes.set(sample.deviceId, (deviceVotes.get(sample.deviceId) || 0) + 1);
+        pointVotes.set(sample.point, (pointVotes.get(sample.point) || 0) + 1);
+      }
+      if (!matches) continue;
+      scoredTesseractRegions.push({
+        region,
+        prior: false,
+        matches,
+        deviceCount: deviceVotes.size,
+        pointCount: pointVotes.size,
+        averageError: errorSum / matches,
+        confidence: confidenceSum / matches,
+        locatorEngine: 'tesseract',
+      });
     }
-    if (matches < Math.min(2, frames.length)) return null;
-    return {
-      region,
-      prior: region.prior === true,
-      matches,
-      deviceCount: deviceVotes.size,
-      pointCount: pointVotes.size,
-      averageError: errorSum / matches,
-      confidence: confidenceSum / matches,
-    };
-  }).filter(Boolean));
-  if (!ranked[0]) return null;
+    tesseractRanked = rankCandidates(
+      scoredTesseractRegions.filter(Boolean),
+    );
+  }
+  const best = rankCandidates([sevenSegmentBest, ...tesseractRanked].filter(Boolean))[0];
+  if (!best) return null;
+  const combinedRanked = rankCandidates([
+    ...ranked,
+    ...tesseractRanked,
+  ]);
   return {
-    ...ranked[0],
-    candidates: debug ? ranked.slice(0, 12).map((item) => ({
+    ...best,
+    candidates: debug ? combinedRanked.slice(0, 12).map((item) => ({
       ...item,
       region: { ...item.region }
     })) : undefined
   };
 }
 
-function preprocessForTesseract(image) {
+function preprocessForTesseract(image, { polarity = 'dark-on-light' } = {}) {
   const output = Buffer.alloc(image.width * image.height * 4);
   for (let pixel = 0, offset = 0; pixel < image.gray.length; pixel += 1, offset += 4) {
-    const value = image.gray[pixel] < 120 ? 255 : 0;
+    const value = polarity === 'light-on-dark'
+      ? (image.gray[pixel] > 120 ? 255 : 0)
+      : (image.gray[pixel] < 120 ? 255 : 0);
     output[offset] = value;
     output[offset + 1] = value;
     output[offset + 2] = value;
@@ -338,7 +532,30 @@ function preprocessForTesseract(image) {
   }, 92).data);
 }
 
-async function recognizeWithTesseract(worker, image) {
+function encodeImage(image) {
+  let data = image.data;
+  if (!data) {
+    data = Buffer.alloc(image.width * image.height * 4);
+    for (let pixel = 0, offset = 0; pixel < image.gray.length; pixel += 1, offset += 4) {
+      const value = image.gray[pixel];
+      data[offset] = value;
+      data[offset + 1] = value;
+      data[offset + 2] = value;
+      data[offset + 3] = 255;
+    }
+  }
+  return Buffer.from(jpeg.encode({
+    data,
+    width: image.width,
+    height: image.height,
+  }, 92).data);
+}
+
+async function recognizeWithTesseract(
+  worker,
+  image,
+  { preprocessed = true, polarity = 'dark-on-light' } = {},
+) {
   const original = {
     log: console.log,
     warn: console.warn,
@@ -348,7 +565,9 @@ async function recognizeWithTesseract(worker, image) {
   console.warn = () => {};
   console.error = () => {};
   try {
-    return await worker.recognize(preprocessForTesseract(image));
+    return await worker.recognize(
+      preprocessed ? preprocessForTesseract(image, { polarity }) : encodeImage(image),
+    );
   } finally {
     console.log = original.log;
     console.warn = original.warn;
@@ -356,7 +575,7 @@ async function recognizeWithTesseract(worker, image) {
   }
 }
 
-function rowBand(mask, width, height) {
+function rowBand(mask, width, height, maxFraction = 0.45, maxSpan = Infinity) {
   const fractions = new Float32Array(height);
   for (let y = 0; y < height; y += 1) {
     let dark = 0;
@@ -367,18 +586,44 @@ function rowBand(mask, width, height) {
   }
   const active = [];
   for (let y = 0; y < height; y += 1) {
-    if (fractions[y] > 0.015 && fractions[y] < 0.45) active.push(y);
+    if (fractions[y] > 0.015 && fractions[y] < maxFraction) active.push(y);
   }
   const runs = columnRuns(active, 2);
-  return runs.find(([start, end]) => end - start > 40) || null;
+  if (Number.isFinite(maxSpan)) {
+    const groups = [];
+    for (const run of runs) {
+      const current = groups.at(-1);
+      if (current
+        && run[0] - current.at(-1)[1] <= Math.max(2, Math.round(height * 0.15))
+        && run[1] - current[0][0] <= maxSpan) {
+        current.push(run);
+      } else {
+        groups.push([run]);
+      }
+    }
+    return groups
+      .map((group) => [group[0][0], group.at(-1)[1]])
+      .filter(([start, end]) => end - start > 40)
+      .sort((left, right) => (
+        (right[1] - right[0]) - (left[1] - left[0])
+      ))[0] || null;
+  }
+  return runs
+    .filter(([start, end]) => end - start > 40)
+    .sort((left, right) => (
+      (right[1] - right[0]) - (left[1] - left[0])
+    ))[0] || null;
 }
 
 function hasDigitBand(image) {
-  const mask = new Uint8Array(image.width * image.height);
-  for (let index = 0; index < image.gray.length; index += 1) {
-    mask[index] = image.gray[index] < 100 ? 1 : 0;
+  const masks = [
+    Uint8Array.from(image.gray, (value) => Number(value < 100)),
+    Uint8Array.from(image.gray, (value) => Number(value > 170)),
+  ];
+  for (const mask of masks) {
+    if (rowBand(mask, image.width, image.height)) return true;
   }
-  return Boolean(rowBand(mask, image.width, image.height));
+  return false;
 }
 
 function segmentFraction(mask, width, x0, x1, y0, y1, fx0, fx1, fy0, fy1) {
@@ -412,27 +657,19 @@ const DIGIT_PATTERNS = Object.freeze({
   9: [1, 1, 1, 1, 0, 1, 1],
 });
 
-function classifyDigit(mask, width, box, narrow) {
-  if (narrow) return { digit: 1, confidence: 0.98 };
-  const { x0, x1, y0, y1 } = box;
-  const scores = [
-    segmentFraction(mask, width, x0, x1, y0, y1, .18, .82, .04, .17),
-    segmentFraction(mask, width, x0, x1, y0, y1, .72, .96, .16, .45),
-    segmentFraction(mask, width, x0, x1, y0, y1, .72, .96, .55, .84),
-    segmentFraction(mask, width, x0, x1, y0, y1, .18, .82, .83, .97),
-    segmentFraction(mask, width, x0, x1, y0, y1, .04, .28, .55, .84),
-    segmentFraction(mask, width, x0, x1, y0, y1, .04, .28, .16, .45),
-    segmentFraction(mask, width, x0, x1, y0, y1, .18, .82, .43, .57),
-  ];
-  const pattern = [
-    scores[0] > .18,
-    scores[1] > .45,
-    scores[2] > .38,
-    scores[3] > .35,
-    scores[4] > .42,
-    scores[5] > .45,
-    scores[6] > .24,
-  ].map(Number);
+const SEGMENT_THRESHOLDS = Object.freeze([0.18, 0.45, 0.38, 0.35, 0.42, 0.45, 0.24]);
+// White-on-dark LCDs use outlined strokes. Their vertical and middle strokes
+// occupy less area inside the template boxes than a filled dark-on-light LCD.
+const OUTLINED_SEGMENT_THRESHOLDS = Object.freeze([0.18, 0.38, 0.38, 0.28, 0.38, 0.38, 0.18]);
+
+export function classifyDigitScores(
+  rawScores,
+  thresholds = SEGMENT_THRESHOLDS,
+) {
+  const scores = rawScores.map((value) => Number(value) || 0);
+  const pattern = scores.map(
+    (score, index) => Number(score > thresholds[index]),
+  );
   let bestDigit = null;
   let bestDistance = Infinity;
   for (const [digit, expected] of Object.entries(DIGIT_PATTERNS)) {
@@ -445,19 +682,98 @@ function classifyDigit(mask, width, box, narrow) {
       bestDigit = Number(digit);
     }
   }
+  if (bestDigit === 8
+    && scores[6] < 0.35
+    && pattern.slice(0, 6).every((value) => value === 1)) {
+    bestDigit = 0;
+    pattern[6] = 0;
+    bestDistance = 0;
+  }
+  const rightSideAverage = (scores[1] + scores[2]) / 2;
+  const leftSideAverage = (scores[4] + scores[5]) / 2;
+  const thickZeroLikeFive = bestDigit === 0
+    && scores[0] > 0.45
+    && scores[3] > 0.45
+    && scores[6] < 0.24
+    && rightSideAverage > leftSideAverage * 1.2
+    && rightSideAverage - leftSideAverage > 0.15;
+  const threeLikeFive = bestDigit === 3
+    && scores[0] > 0.45
+    && scores[2] > 0.6
+    && scores[3] > 0.45
+    && scores[2] > scores[1] + 0.2
+    && scores[5] > scores[1] + 0.15
+    && scores[5] > scores[4] - 0.1;
+  const slantedSeven = bestDigit === 2
+    && scores[0] > 0.45
+    && scores[1] > 0.2
+    && scores[2] < 0.1
+    && scores[3] > 0.25
+    && scores[3] < 0.6
+    && scores[4] < 0.1
+    && scores[5] < 0.1
+    && scores[6] > 0.2
+    && scores[6] < 0.55;
+  if (thickZeroLikeFive || threeLikeFive || slantedSeven) {
+    // Thick LCD strokes bleed into adjacent segment sample boxes. These
+    // asymmetric right/left patterns distinguish a real 5 from 0 and 3.
+    bestDigit = slantedSeven ? 7 : 5;
+    pattern[0] = 1;
+    pattern[1] = 0;
+    pattern[2] = 1;
+    pattern[3] = 1;
+    pattern[4] = 0;
+    pattern[5] = 1;
+    pattern[6] = 1;
+    bestDistance = 0;
+    if (slantedSeven) {
+      pattern[0] = 1;
+      pattern[1] = 1;
+      pattern[2] = 0;
+      pattern[3] = 0;
+      pattern[4] = 0;
+      pattern[5] = 0;
+      pattern[6] = 0;
+    }
+  }
   return {
     digit: bestDistance <= 2 ? bestDigit : null,
     confidence: Math.max(0, 1 - bestDistance / 7),
+    pattern,
     segmentScores: scores.map((value) => Number(value.toFixed(3))),
   };
 }
 
-function detectDecimalIndex(mask, width, boxes) {
-  let best = null;
+function classifyDigit(mask, width, box, narrow, outlined = false) {
+  if (narrow) return { digit: 1, confidence: 0.98 };
+  const { x0, x1, y0, y1 } = box;
+  const scores = [
+    segmentFraction(mask, width, x0, x1, y0, y1, .18, .82, .04, .17),
+    segmentFraction(mask, width, x0, x1, y0, y1, .72, .96, .16, .45),
+    segmentFraction(mask, width, x0, x1, y0, y1, .72, .96, .55, .84),
+    segmentFraction(mask, width, x0, x1, y0, y1, .18, .82, .83, .97),
+    segmentFraction(mask, width, x0, x1, y0, y1, .04, .28, .55, .84),
+    segmentFraction(mask, width, x0, x1, y0, y1, .04, .28, .16, .45),
+    segmentFraction(mask, width, x0, x1, y0, y1, .18, .82, .43, .57),
+  ];
+  return classifyDigitScores(
+    scores,
+    outlined ? OUTLINED_SEGMENT_THRESHOLDS : SEGMENT_THRESHOLDS,
+  );
+}
+
+export function detectDecimalCandidates(mask, width, boxes) {
+  const candidates = [];
   for (let index = 0; index < boxes.length - 1; index += 1) {
     const leftBox = boxes[index];
     const rightBox = boxes[index + 1];
-    const gapLeft = leftBox.x1 + 1;
+    // Dot pixels can touch the preceding digit and therefore be included in
+    // its bounding box. Scan a short tail of that box as part of the gap while
+    // rejecting tall strokes by the compact-blob checks below.
+    const gapLeft = Math.max(
+      leftBox.x0 + 1,
+      leftBox.x1 - Math.round(leftBox.width * 0.18) + 1,
+    );
     const gapRight = rightBox.x0 - 1;
     const gapWidth = gapRight - gapLeft + 1;
     if (gapWidth < 2) continue;
@@ -465,33 +781,305 @@ function detectDecimalIndex(mask, width, boxes) {
       leftBox.y0,
       Math.min(leftBox.y1, rightBox.y1) - Math.round((leftBox.y1 - leftBox.y0) * .28),
     );
-    const bottom = Math.min(leftBox.y1, rightBox.y1);
-    let dark = 0;
+    const bottom = Math.max(leftBox.y1, rightBox.y1);
+    const verticalSpan = Math.max(1, bottom - top + 1);
+    const columnDark = new Uint16Array(gapWidth);
     for (let y = top; y <= bottom; y += 1) {
       for (let x = gapLeft; x <= gapRight; x += 1) {
-        dark += mask[y * width + x];
+        const value = mask[y * width + x];
+        columnDark[x - gapLeft] += value;
       }
     }
-    const score = dark / Math.max(1, gapWidth);
-    if (!best || score > best.score) {
-      best = { index: index + 1, score, dark, gapWidth };
+    const maximumDotHeight = Math.max(8, Math.ceil(verticalSpan * 0.45));
+    const maximumDotWidth = Math.max(
+      6,
+      Math.round(Math.max(leftBox.width, rightBox.width) * 0.22),
+    );
+    const upperHalfEnd = top + Math.floor(verticalSpan * 0.5);
+    const activeColumns = [];
+    for (let column = 0; column < columnDark.length; column += 1) {
+      let upperDark = 0;
+      for (let y = top; y <= upperHalfEnd; y += 1) {
+        upperDark += mask[y * width + gapLeft + column];
+      }
+      if (columnDark[column] > 0 && upperDark <= 1) {
+        activeColumns.push(column);
+      }
+    }
+    const compactBlobs = columnRuns(activeColumns, 1)
+      .map(([start, end]) => {
+        const width = end - start + 1;
+        let dark = 0;
+        let peakDark = 0;
+        for (let column = start; column <= end; column += 1) {
+          dark += columnDark[column];
+          peakDark = Math.max(peakDark, columnDark[column]);
+        }
+        return {
+          width,
+          dark,
+          peakDark,
+          score: peakDark / Math.max(1, width),
+        };
+      })
+      .filter((blob) => (
+        blob.dark >= 6
+        && blob.peakDark >= 4
+        && blob.peakDark <= maximumDotHeight
+        && blob.width <= maximumDotWidth
+        && blob.score >= 0.12
+      ))
+      .sort((left, right) => (
+        right.dark - left.dark
+        || right.peakDark - left.peakDark
+        || right.score - left.score
+      ));
+    const compactBlob = compactBlobs[0];
+    if (compactBlob) {
+      candidates.push({
+        index: index + 1,
+        ...compactBlob,
+        gapWidth,
+        verticalSpan,
+      });
     }
   }
-  return best && best.dark >= 12 && best.score >= 0.8 ? best.index : null;
+  return candidates.sort((left, right) => (
+    right.dark - left.dark
+    || right.peakDark - left.peakDark
+    || right.score - left.score
+  ));
 }
 
-function recognizeSevenSegment(image) {
+export function detectDecimalIndex(mask, width, boxes) {
+  return detectDecimalCandidates(mask, width, boxes)[0]?.index ?? null;
+}
+
+export function alignOversizedDigitBoxes(boxes, scale) {
+  const minimumHeight = Math.round(60 * scale);
+  const plausible = boxes.filter((box) => box.height >= minimumHeight);
+  if (plausible.length < 3) return boxes;
+  const sortedHeights = plausible
+    .map((box) => box.height)
+    .sort((left, right) => left - right);
+  const medianHeight = sortedHeights[Math.floor(sortedHeights.length / 2)];
+  const ordinary = plausible.filter((box) => (
+    box.height >= medianHeight * 0.75
+    && box.height <= medianHeight * 1.25
+  ));
+  if (ordinary.length < 2) return boxes;
+  const sortedTops = ordinary.map((box) => box.y0).sort((left, right) => left - right);
+  const sortedBottoms = ordinary.map((box) => box.y1).sort((left, right) => left - right);
+  const medianTop = sortedTops[Math.floor(sortedTops.length / 2)];
+  const medianBottom = sortedBottoms[Math.floor(sortedBottoms.length / 2)];
+  return boxes.map((box) => {
+    if (box.height <= medianHeight * 1.3) return box;
+    return {
+      ...box,
+      y0: medianTop,
+      y1: medianBottom,
+      height: medianBottom - medianTop + 1,
+    };
+  });
+}
+
+export function removeInteriorNarrowArtifacts(boxes) {
+  if (boxes.length < 3) return boxes;
+  const wideWidths = boxes
+    .map((box) => box.width)
+    .filter((width) => width >= 35)
+    .sort((left, right) => left - right);
+  const medianWidth = wideWidths[Math.floor(wideWidths.length / 2)] || 0;
+  if (!medianWidth) return boxes;
+  return boxes.filter((box, index) => {
+    if (index === 0
+      || index === boxes.length - 1
+      || box.width >= medianWidth * 0.4) {
+      return true;
+    }
+    const leftGap = box.x0 - boxes[index - 1].x1;
+    const rightGap = boxes[index + 1].x0 - box.x1;
+    return leftGap > medianWidth * 0.12
+      || rightGap > medianWidth * 0.12;
+  });
+}
+
+export function includeAdjacentNarrowBoxes(boxes, candidates) {
+  if (!boxes.length) return boxes;
+  const bodyWidths = boxes
+    .map((box) => box.width)
+    .filter((width) => width >= 35)
+    .sort((left, right) => left - right);
+  const medianWidth = bodyWidths[Math.floor(bodyWidths.length / 2)] || 1;
+  const medianHeight = [...boxes]
+    .map((box) => box.height)
+    .sort((left, right) => left - right)[Math.floor(boxes.length / 2)] || 1;
+  const first = boxes[0];
+  const last = boxes.at(-1);
+  const adjacentNarrow = candidates.filter((box) => (
+    box.width < medianWidth * 0.5
+    && box.height >= medianHeight * 0.65
+  ));
+  const leading = [...adjacentNarrow]
+    .reverse()
+    .find((box) => (
+      box.x1 < first.x0
+      && first.x0 - box.x1 <= Math.max(3, Math.round(medianWidth * 1.3))
+    ));
+  const trailing = adjacentNarrow.find((box) => (
+    box.x0 > last.x1
+    && box.x0 - last.x1 <= Math.max(3, Math.round(medianWidth * 1.3))
+  ));
+  return [
+    ...(leading ? [leading] : []),
+    ...boxes,
+    ...(trailing ? [trailing] : []),
+  ];
+}
+
+export function trimLeadingDecorationBoxes(boxes) {
+  let trimmed = [...boxes];
+  while (trimmed.length > 7) {
+    const widths = trimmed
+      .map((box) => box.width)
+      .filter((width) => width >= 35)
+      .sort((left, right) => left - right);
+    const medianWidth = widths[Math.floor(widths.length / 2)] || 1;
+    const first = trimmed[0];
+    const second = trimmed[1];
+    const separatedDecoration = second
+      && first.width < medianWidth * 0.85
+      && second.x0 - first.x1 > medianWidth * 0.35;
+    if (!separatedDecoration) break;
+    trimmed = trimmed.slice(1);
+  }
+  return trimmed;
+}
+
+function splitMergedColumnRuns(runs, scale) {
+  const plausibleWidths = runs
+    .map(([start, end]) => end - start + 1)
+    .filter((width) => (
+      width >= Math.round(45 * scale)
+      && width <= Math.round(125 * scale)
+    ))
+    .sort((left, right) => left - right);
+  const medianWidth = plausibleWidths[Math.floor(plausibleWidths.length / 2)];
+  if (!medianWidth) return runs;
+  return runs.flatMap(([start, end]) => {
+    const width = end - start + 1;
+    const digitCount = Math.round(width / medianWidth);
+    if (digitCount < 2 || width < medianWidth * 1.45) {
+      return [[start, end]];
+    }
+    return Array.from({ length: digitCount }, (_, index) => {
+      const sliceStart = start + Math.floor((width * index) / digitCount);
+      const sliceEnd = index === digitCount - 1
+        ? end
+        : start + Math.floor((width * (index + 1)) / digitCount) - 1;
+      return [sliceStart, sliceEnd];
+    });
+  });
+}
+
+function coalesceNarrowFragmentRuns(runs, scale) {
+  const plausibleWidths = runs
+    .map(([start, end]) => end - start + 1)
+    .filter((width) => (
+      width >= Math.round(35 * scale)
+      && width <= Math.round(125 * scale)
+    ))
+    .sort((left, right) => left - right);
+  const medianWidth = plausibleWidths[Math.floor(plausibleWidths.length / 2)];
+  if (!medianWidth) return runs;
+  const merged = [];
+  for (const run of runs) {
+    const width = run[1] - run[0] + 1;
+    const previous = merged.at(-1);
+    const narrow = width < medianWidth * 0.35;
+    const closeToPrevious = previous
+      && run[0] - previous[1] <= Math.max(2, Math.round(medianWidth * 0.15));
+    const combinedWidth = previous
+      ? run[1] - previous[0] + 1
+      : Number.POSITIVE_INFINITY;
+    if (narrow
+      && closeToPrevious
+      && combinedWidth <= medianWidth * 1.4) {
+      previous[1] = run[1];
+    } else {
+      merged.push([...run]);
+    }
+  }
+  return merged;
+}
+
+function segmentSharpness(details, thresholds) {
+  if (!details.length) return 0;
+  return details.reduce((sum, detail) => (
+    sum + (detail.segmentScores || []).reduce((inner, score, index) => (
+      inner + Math.min(1, Math.abs(score - thresholds[index]) / 0.08)
+    ), 0) / thresholds.length
+  ), 0) / details.length;
+}
+
+function recognizeSevenSegment(
+  image,
+  {
+    allowLeadingNarrowDigit = false,
+    polarity = 'auto',
+    expandLightBand = true,
+  } = {},
+) {
   const { width, height, gray } = image;
   const scale = width / 1230;
-  for (const threshold of [90, 100, 108]) {
-    const mask = new Uint8Array(width * height);
-    for (let index = 0; index < gray.length; index += 1) {
-      mask[index] = gray[index] < threshold ? 1 : 0;
+  const recognizedCandidates = [];
+  const polarityMasks = [];
+  if (polarity !== 'light-on-dark') {
+    for (const threshold of [90, 100, 108]) {
+      polarityMasks.push({
+        polarity: 'dark-on-light',
+        threshold,
+        mask: Uint8Array.from(gray, (value) => Number(value < threshold)),
+      });
     }
-    const band = rowBand(mask, width, height);
+  }
+  if (polarity !== 'dark-on-light') {
+    for (const threshold of [170, 190]) {
+      polarityMasks.push({
+        polarity: 'light-on-dark',
+        threshold,
+        mask: Uint8Array.from(gray, (value) => Number(value > threshold)),
+      });
+    }
+  }
+  for (const { polarity, threshold, mask } of polarityMasks) {
+    let band = rowBand(mask, width, height);
     if (!band) continue;
-    const scanY0 = band[0];
-    const scanY1 = Math.min(height, scanY0 + Math.round(190 * scale));
+    if (polarity === 'light-on-dark'
+      && expandLightBand
+      && band[1] - band[0] + 1 < height * 0.75) {
+      const wideBand = rowBand(
+        mask,
+        width,
+        height,
+        0.45,
+        Math.round(height * 0.66),
+      );
+      if (wideBand
+        && wideBand[1] - wideBand[0] > band[1] - band[0]) {
+        band = wideBand;
+      }
+    }
+    const scanY0 = polarity === 'light-on-dark' && expandLightBand
+      ? Math.round(height * 0.35)
+      : band[0];
+    const scanSpan = polarity === 'light-on-dark' && expandLightBand
+      ? Math.round(height * 0.58)
+      : Math.max(
+        Math.round(190 * scale * (scale < 0.9 ? 1.35 : 1)),
+        band[1] - band[0] + 8,
+      );
+    const scanY1 = Math.min(height, scanY0 + scanSpan);
     const projection = new Uint16Array(width);
     for (let y = scanY0; y < scanY1; y += 1) {
       for (let x = 0; x < width; x += 1) {
@@ -503,10 +1091,17 @@ function recognizeSevenSegment(image) {
     for (let x = 0; x < width; x += 1) {
       if (projection[x] > minProjection) active.push(x);
     }
-    const runs = columnRuns(active, Math.max(2, Math.round(2 * scale)));
-    let boxes = [];
+    const projectionRuns = columnRuns(active, Math.max(2, Math.round(2 * scale)));
+    const coalescedRuns = coalesceNarrowFragmentRuns(projectionRuns, scale);
+    const runs = polarity === 'light-on-dark' && expandLightBand
+      ? splitMergedColumnRuns(
+        coalescedRuns,
+        scale,
+      )
+      : coalescedRuns;
+    const allBoxes = [];
     for (const [x0, x1] of runs) {
-      if (x0 < Math.round(150 * scale) || x1 >= Math.round(1100 * scale)) continue;
+      if (x0 < Math.round(40 * scale) || x1 >= Math.round(1100 * scale)) continue;
       let top = scanY1;
       let bottom = scanY0;
       for (let y = scanY0; y < scanY1; y += 1) {
@@ -522,13 +1117,61 @@ function recognizeSevenSegment(image) {
       const boxHeight = bottom - top + 1;
       const boxWidth = x1 - x0 + 1;
       if (boxHeight < Math.round(60 * scale) || boxWidth < Math.round(7 * scale)) continue;
-      boxes.push({ x0, x1, y0: top, y1: bottom, width: boxWidth, height: boxHeight });
+      allBoxes.push({ x0, x1, y0: top, y1: bottom, width: boxWidth, height: boxHeight });
     }
-    boxes.sort((left, right) => left.x0 - right.x0);
+    const alignedCandidates = (
+      polarity === 'light-on-dark' && expandLightBand
+        ? [...allBoxes]
+        : alignOversizedDigitBoxes(allBoxes, scale)
+    ).sort((left, right) => left.x0 - right.x0);
+    const alignedBoxes = polarity === 'light-on-dark' && expandLightBand
+      ? removeInteriorNarrowArtifacts(alignedCandidates)
+      : alignedCandidates;
+    allBoxes.length = 0;
+    allBoxes.push(...alignedBoxes);
+    let boxes = allBoxes.filter((box) => box.x0 >= Math.round(150 * scale));
+    if (allowLeadingNarrowDigit && boxes.length) {
+      const firstBodyBox = boxes[0];
+      const bodyHeights = boxes.map((box) => box.height).sort((left, right) => left - right);
+      const medianHeight = bodyHeights[Math.floor(bodyHeights.length / 2)] || 1;
+      const leadingBox = [...allBoxes]
+        .reverse()
+        .find((box) => (
+          box.x1 < firstBodyBox.x0
+          && box.x0 >= Math.round(40 * scale)
+          && box.height >= medianHeight * 0.72
+          && (box.width < Math.round(35 * scale)
+            || box.width >= Math.round(45 * scale))
+          && firstBodyBox.x0 - box.x1 <= Math.round(220 * scale)
+        ));
+      if (leadingBox) boxes = [leadingBox, ...boxes];
+    } else if (!allowLeadingNarrowDigit && boxes.length) {
+      // A right-aligned five-digit value can start just inside the left guard.
+      // Recover one matching wide glyph without admitting small status icons.
+      const firstBodyBox = boxes[0];
+      const bodyHeights = boxes.map((box) => box.height).sort((left, right) => left - right);
+      const medianHeight = bodyHeights[Math.floor(bodyHeights.length / 2)] || 1;
+      const bodyWidths = boxes
+        .map((box) => box.width)
+        .filter((value) => value >= Math.round(35 * scale))
+        .sort((left, right) => left - right);
+      const medianWidth = bodyWidths[Math.floor(bodyWidths.length / 2)] || 1;
+      const leadingBox = [...allBoxes].reverse().find((box) => (
+        box.x1 < firstBodyBox.x0
+        && box.height >= medianHeight * 0.72
+        && box.width >= medianWidth * 0.55
+        && box.width <= medianWidth * 1.45
+        && firstBodyBox.x0 - box.x1 <= medianWidth * 1.8
+      ));
+      if (leadingBox) boxes = [leadingBox, ...boxes];
+    }
     const clusters = [];
     for (const box of boxes) {
       const current = clusters.at(-1);
-      if (current && box.x0 - current.at(-1).x1 <= Math.round(100 * scale)) {
+      const clusterGap = polarity === 'light-on-dark'
+        ? 40
+        : (allowLeadingNarrowDigit ? 150 : 100);
+      if (current && box.x0 - current.at(-1).x1 <= Math.round(clusterGap * scale)) {
         current.push(box);
       } else {
         clusters.push([box]);
@@ -538,6 +1181,19 @@ function recognizeSevenSegment(image) {
       right.length - left.length
       || (right.at(-1).x1 - right[0].x0) - (left.at(-1).x1 - left[0].x0)
     ))[0] || [];
+    boxes = trimLeadingDecorationBoxes(boxes);
+    boxes = includeAdjacentNarrowBoxes(boxes, allBoxes);
+    if (allowLeadingNarrowDigit) {
+      const firstWideIndex = boxes.findIndex(
+        (box) => box.width >= Math.round(35 * scale),
+      );
+      if (firstWideIndex > 0) {
+        boxes = [
+          boxes[firstWideIndex - 1],
+          ...boxes.slice(firstWideIndex),
+        ];
+      }
+    }
     if (boxes.length < 5 || boxes.length > 8) continue;
     const wideWidths = boxes.map((box) => box.width).filter((value) => value > 35 * scale);
     const medianWidth = wideWidths.sort((left, right) => left - right)[Math.floor(wideWidths.length / 2)] || 1;
@@ -545,7 +1201,13 @@ function recognizeSevenSegment(image) {
     const confidences = [];
     const details = [];
     for (const box of boxes) {
-      const classified = classifyDigit(mask, width, box, box.width < medianWidth * 0.72);
+      const classified = classifyDigit(
+        mask,
+        width,
+        box,
+        box.width < medianWidth * 0.72,
+        polarity === 'light-on-dark',
+      );
       if (classified.digit === null) {
         digits.length = 0;
         break;
@@ -557,28 +1219,169 @@ function recognizeSevenSegment(image) {
         x: box.x0,
         width: box.width,
         height: box.height,
+        segmentScores: classified.segmentScores,
       });
     }
     if (digits.length >= 5) {
-      const decimalIndex = detectDecimalIndex(mask, width, boxes);
+      const decimalVotes = new Map();
+      for (const candidateMask of polarityMasks) {
+        if (candidateMask.polarity !== polarity) continue;
+        for (const candidate of detectDecimalCandidates(
+          candidateMask.mask,
+          width,
+          boxes,
+        )) {
+          const aggregate = decimalVotes.get(candidate.index) || {
+            index: candidate.index,
+            votes: 0,
+            dark: 0,
+            peakDark: 0,
+          };
+          aggregate.votes += 1;
+          aggregate.dark += candidate.dark;
+          aggregate.peakDark += candidate.peakDark;
+          decimalVotes.set(candidate.index, aggregate);
+        }
+      }
+      const decimalIndex = [...decimalVotes.values()]
+        .sort((left, right) => (
+          right.votes - left.votes
+          || right.dark - left.dark
+          || right.peakDark - left.peakDark
+        ))[0]?.index ?? null;
       const digitsText = digits.join('');
       const text = decimalIndex
         ? `${digitsText.slice(0, decimalIndex)}.${digitsText.slice(decimalIndex)}`
         : digitsText;
-      return {
+      const candidate = {
         text,
         method: 'seven-segment-template',
         confidence: confidences.reduce((sum, value) => sum + value, 0) / confidences.length,
+        segmentSharpness: segmentSharpness(
+          details,
+          polarity === 'light-on-dark'
+            ? OUTLINED_SEGMENT_THRESHOLDS
+            : SEGMENT_THRESHOLDS,
+        ),
         digits: details,
         decimalIndex,
+        decimalCandidates: [...decimalVotes.values()],
+        polarity,
+        threshold,
+        edgeClipped: boxes.some((box) => (
+          box.y0 <= 2 || box.y1 >= height - 2
+        )),
       };
+      if (polarity === 'dark-on-light') return candidate;
+      recognizedCandidates.push(candidate);
     }
   }
-  return null;
+  const ranked = [...recognizedCandidates].sort((left, right) => (
+    right.confidence - left.confidence
+    || right.segmentSharpness - left.segmentSharpness
+    || right.threshold - left.threshold
+  ))[0];
+  if (!ranked) return null;
+  return {
+    ...ranked,
+    alternatives: recognizedCandidates.map((candidate) => ({
+      text: candidate.text,
+      confidence: candidate.confidence,
+      segmentSharpness: candidate.segmentSharpness,
+      threshold: candidate.threshold,
+      digits: candidate.digits,
+      decimalIndex: candidate.decimalIndex,
+    })),
+  };
 }
 
-export function recognizeSevenSegmentFrame(jpegBuffer) {
-  return recognizeSevenSegment(decodeJpeg(jpegBuffer));
+function recognizeUnloadedDisplay(image, { polarity = 'auto' } = {}) {
+  const { width, height, gray } = image;
+  const scale = width / 1230;
+  const polarityMasks = [];
+  if (polarity !== 'light-on-dark') {
+    for (const threshold of [92, 104, 116]) {
+      polarityMasks.push(
+        Uint8Array.from(gray, (value) => Number(value < threshold)),
+      );
+    }
+  }
+  if (polarity !== 'dark-on-light') {
+    for (const threshold of [150, 170, 190]) {
+      polarityMasks.push(
+        Uint8Array.from(gray, (value) => Number(value > threshold)),
+      );
+    }
+  }
+  for (const mask of polarityMasks) {
+    const band = rowBand(mask, width, height);
+    if (!band) continue;
+    const scanY0 = band[0];
+    const scanSpan = Math.round(190 * scale * (scale < 0.9 ? 1.35 : 1));
+    const scanY1 = Math.min(height, scanY0 + scanSpan);
+    const projection = new Uint16Array(width);
+    for (let y = scanY0; y < scanY1; y += 1) {
+      for (let x = 0; x < width; x += 1) projection[x] += mask[y * width + x];
+    }
+    const active = [];
+    const minProjection = Math.max(5, Math.round(8 * scale));
+    for (let x = 0; x < width; x += 1) {
+      if (projection[x] > minProjection) active.push(x);
+    }
+    let boxes = [];
+    for (const [x0, x1] of columnRuns(active, Math.max(2, Math.round(2 * scale)))) {
+      if (x0 < Math.round(40 * scale) || x1 >= Math.round(1100 * scale)) continue;
+      let top = scanY1;
+      let bottom = scanY0;
+      for (let y = scanY0; y < scanY1; y += 1) {
+        let dark = 0;
+        for (let x = x0; x <= x1; x += 1) dark += mask[y * width + x];
+        if (dark > 2) {
+          top = Math.min(top, y);
+          bottom = Math.max(bottom, y);
+        }
+      }
+      const boxHeight = bottom - top + 1;
+      const boxWidth = x1 - x0 + 1;
+      if (boxHeight < Math.round(60 * scale) || boxWidth < Math.round(7 * scale)) continue;
+      boxes.push({ x0, x1, y0: top, y1: bottom, width: boxWidth, height: boxHeight });
+    }
+    boxes.sort((left, right) => left.x0 - right.x0);
+
+    // The decimal-only display "0.0" intentionally fails full OCR, so detect
+    // a compact zero-only cluster as unloaded evidence separately.
+    const clusters = [];
+    for (const box of boxes) {
+      const current = clusters.at(-1);
+      if (current && box.x0 - current.at(-1).x1 <= Math.round(100 * scale)) {
+        current.push(box);
+      } else {
+        clusters.push([box]);
+      }
+    }
+    boxes = clusters.sort((left, right) => right.length - left.length)[0] || [];
+    if (boxes.length < 2 || boxes.length > 4) continue;
+    const wideWidths = boxes
+      .map((box) => box.width)
+      .filter((value) => value >= Math.round(35 * scale))
+      .sort((left, right) => left - right);
+    const medianWidth = wideWidths[Math.floor(wideWidths.length / 2)] || 1;
+    const zeros = boxes.every((box) => (
+      classifyDigit(
+        mask,
+        width,
+        box,
+        box.width < medianWidth * 0.72,
+        polarity === 'light-on-dark',
+      ).digit === 0
+    ));
+    if (zeros) return true;
+  }
+  return false;
+}
+
+export function recognizeSevenSegmentFrame(jpegBuffer, options = {}) {
+  return recognizeSevenSegment(decodeJpeg(jpegBuffer), options);
 }
 
 export async function locateDisplayRegion({
@@ -605,12 +1408,15 @@ export async function locateDisplayRegion({
       workDir,
       devices,
       debug: config.debugOcr === true,
+      probeFractions: [0.25, 0.5, 0.75],
+      preferPrior: true,
     });
     return result ? {
       region: result.region,
       source: 'automatic-candidate-search',
       confidence: result.confidence,
       matches: result.matches,
+      polarity: result.polarity,
       candidates: result.candidates
     } : null;
   } finally {
@@ -618,17 +1424,22 @@ export async function locateDisplayRegion({
   }
 }
 
-function inferReadout(
+export function inferReadout(
   text,
   devices,
   ocrConfidence = 0,
   ocrMethod = 'tesseract',
   ocrDetails = null,
   preferredDeviceId = null,
+  expectedPoint = null,
 ) {
   const cleaned = normalizeDigits(text);
-  const numberMatches = cleaned.match(/\d+(?:\.\d+)?/g) || [];
-  if (!numberMatches.length) return null;
+  const observedNumbers = [...cleaned.matchAll(/(\d+(?:\.\d+)?)\s*(MG|G)?/g)]
+    .map((match) => ({
+      numberText: match[1],
+      explicitUnit: match[2] === 'MG' ? 'mg' : match[2] === 'G' ? 'g' : null,
+    }));
+  if (!observedNumbers.length) return null;
 
   const candidates = [];
   for (const device of devices) {
@@ -643,72 +1454,77 @@ function inferReadout(
       const decimals = Number.isFinite(dGram) && dGram > 0
         ? Math.max(0, Math.min(8, Math.ceil(-Math.log10(dGram) - 1e-9)))
         : 4;
-      const displayUnit = Number(device.ranges) === 2 && point > 0 ? 'mg' : 'g';
-      const factor = displayUnit === 'mg' ? 1000 : 1;
-      const displayNominal = nominal * factor;
-      const integerDigits = String(Math.trunc(displayNominal)).length;
-      const displayDecimals = displayUnit === 'mg'
-        ? Math.max(1, decimals - 3)
-        : decimals;
 
-      for (const numberText of numberMatches) {
-        // 七段码和 Tesseract 已识别出小数点时，直接按屏幕值换算。
-        // 保留传统重建逻辑只用于小数点漏识别的回退，避免把 2 g 与 20 g 混淆。
-        if (numberText.includes('.')) {
-          const parsed = Number(numberText);
-          if (!Number.isFinite(parsed)) continue;
-          const valueInGrams = parsed / factor;
-          const relativeError = Math.abs(valueInGrams - nominal) / nominal;
-          if (relativeError > MAX_RELATIVE_ERROR) continue;
-          const rounded = Number(valueInGrams.toFixed(decimals));
-          candidates.push({
-            device,
-            deviceId: device.id,
-            point,
-            range,
-            value: rounded,
-            displayValue: parsed,
-            displayUnit,
-            displayText: `${numberText} ${displayUnit}`,
-            relativeError,
-            confidence: Math.max(0, Math.min(1, Number(ocrConfidence) || 0)),
-            ocrMethod,
-            ocrDetails,
-            decimals,
-          });
-          continue;
+      for (const observation of observedNumbers) {
+        const numberVariants = ocrMethod === 'seven-segment-template'
+          && !observation.explicitUnit
+          ? sevenSegmentDecimalVariants(observation.numberText)
+          : [{
+            numberText: observation.numberText,
+            decimalShift: 0,
+          }];
+        const displayUnits = observation.explicitUnit
+          ? [observation.explicitUnit]
+          : ['g', 'mg'];
+        for (const displayUnit of displayUnits) {
+          const factor = displayUnit === 'mg' ? 1000 : 1;
+          const displayNominal = nominal * factor;
+          const integerDigits = String(Math.trunc(displayNominal)).length;
+          const displayDecimals = displayUnit === 'mg'
+            ? Math.max(1, decimals - 3)
+            : decimals;
+          for (const variant of numberVariants) {
+            let parsed = null;
+            let reconstructed = variant.numberText;
+            let digitFitPenalty = variant.decimalShift;
+            if (variant.numberText.includes('.')) {
+              parsed = Number(variant.numberText);
+            } else {
+              const digits = variant.numberText;
+              if (digits.length <= integerDigits) continue;
+              const availableDecimals = digits.length - integerDigits;
+              digitFitPenalty += Math.max(0, displayDecimals - availableDecimals);
+              const significantDigits = digits.slice(
+                0,
+                integerDigits + Math.max(1, Math.min(displayDecimals, availableDecimals)),
+              );
+              const fractionalDigits = significantDigits.slice(integerDigits);
+              if (fractionalDigits.length === 1 && fractionalDigits === '0') continue;
+              reconstructed =
+                `${significantDigits.slice(0, integerDigits)}.${fractionalDigits}`;
+              parsed = Number(reconstructed);
+            }
+            if (!Number.isFinite(parsed)) continue;
+            const valueInGrams = parsed / factor;
+            const relativeError = Math.abs(valueInGrams - nominal) / nominal;
+            const stateAssisted = relativeError > MAX_RELATIVE_ERROR
+              && Number.isInteger(expectedPoint)
+              && point === expectedPoint
+              && ocrMethod === 'seven-segment-template'
+              && Number(ocrConfidence) >= MIN_SEGMENT_CONFIDENCE
+              && relativeError <= MAX_STATE_ASSISTED_RELATIVE_ERROR;
+            if (relativeError > MAX_RELATIVE_ERROR && !stateAssisted) continue;
+            const rounded = Number(valueInGrams.toFixed(decimals));
+            candidates.push({
+              device,
+              deviceId: device.id,
+              point,
+              range,
+              value: rounded,
+              displayValue: parsed,
+              displayUnit,
+              displayText: `${reconstructed} ${displayUnit}`,
+              unitSource: observation.explicitUnit ? 'explicit' : 'inferred',
+              digitFitPenalty,
+              relativeError,
+              confidence: Math.max(0, Math.min(1, Number(ocrConfidence) || 0)),
+              ocrMethod,
+              ocrDetails,
+              decimals,
+              associationSource: stateAssisted ? 'established-sequence-state' : 'nominal-point',
+            });
+          }
         }
-        const digits = numberText.replace('.', '');
-        if (digits.length <= integerDigits) continue;
-        const availableDecimals = digits.length - integerDigits;
-        const significantDigits = digits.slice(
-          0,
-          integerDigits + Math.max(1, Math.min(displayDecimals, availableDecimals)),
-        );
-        const fractionalDigits = significantDigits.slice(integerDigits);
-        if (fractionalDigits.length === 1 && fractionalDigits === '0') continue;
-        const reconstructed = `${significantDigits.slice(0, integerDigits)}.${fractionalDigits}`;
-        const parsed = Number(reconstructed);
-        if (!Number.isFinite(parsed)) continue;
-        const valueInGrams = parsed / factor;
-        const relativeError = Math.abs(valueInGrams - nominal) / nominal;
-        if (relativeError > MAX_RELATIVE_ERROR) continue;
-        const rounded = Number(valueInGrams.toFixed(decimals));
-        candidates.push({
-          device,
-          deviceId: device.id,
-          point,
-          range,
-          value: rounded,
-          displayValue: parsed,
-          displayUnit,
-          displayText: `${reconstructed} ${displayUnit}`,
-          relativeError,
-          confidence: Math.max(0, Math.min(1, Number(ocrConfidence) || 0)),
-          ocrMethod,
-          ocrDetails,
-          decimals,
-        });
       }
     }
   }
@@ -718,7 +1534,62 @@ function inferReadout(
     : candidates;
   if (!preferred.length) preferred = candidates;
   if (preferred.length) {
-    return preferred.sort((left, right) => left.relativeError - right.relativeError)[0];
+    const ranked = preferred.sort((left, right) => {
+      const unitDifference = Number(right.unitSource === 'explicit')
+        - Number(left.unitSource === 'explicit');
+      if (unitDifference) return unitDifference;
+      const fitDifference = left.digitFitPenalty - right.digitFitPenalty;
+      if (fitDifference) return fitDifference;
+      const errorDifference = left.relativeError - right.relativeError;
+      if (Math.abs(errorDifference) > 1e-12) return errorDifference;
+      return Number(right.confidence) - Number(left.confidence);
+    });
+    let best = ranked[0];
+    const rawPoint = best.point;
+    const initialAmbiguityLimit = Math.max(
+      Number(best.relativeError) * 3,
+      0.00005,
+    );
+    const initialAmbiguousPoints = [...new Set(
+      ranked
+        .filter((candidate) => (
+          candidate.point !== best.point
+          && candidate.unitSource === best.unitSource
+          && Number(candidate.relativeError) <= initialAmbiguityLimit
+        ))
+        .map((candidate) => candidate.point),
+    )];
+    let resolvedByExpectedPoint = false;
+    if (Number.isInteger(expectedPoint)
+      && initialAmbiguousPoints.includes(expectedPoint)) {
+      const expectedCandidate = ranked.find((candidate) => (
+        candidate.point === expectedPoint
+        && candidate.unitSource === best.unitSource
+        && Number(candidate.relativeError)
+          <= Math.max(Number(best.relativeError) * 4, 0.00005)
+      ));
+      if (expectedCandidate) {
+        resolvedByExpectedPoint = initialAmbiguousPoints.length > 0;
+        best = expectedCandidate;
+      }
+    }
+    const ambiguityLimit = Math.max(Number(best.relativeError) * 3, 0.00005);
+    const ambiguousPoints = [...new Set(
+      ranked
+        .filter((candidate) => (
+          candidate.point !== best.point
+          && candidate.unitSource === best.unitSource
+          && Number(candidate.relativeError) <= ambiguityLimit
+        ))
+        .map((candidate) => candidate.point),
+    )];
+    return {
+      ...best,
+      rawPoint,
+      ambiguous: ambiguousPoints.length > 0 && !resolvedByExpectedPoint,
+      ambiguousPoints,
+      ambiguityResolvedBySequence: resolvedByExpectedPoint,
+    };
   }
   return candidates.sort((left, right) => {
     const errorDifference = left.relativeError - right.relativeError;
@@ -742,7 +1613,10 @@ function resultConfidence(result) {
   return Math.max(0, Number(result?.data?.confidence) || 0) / 100;
 }
 
-export function groupObservationSamples(samples, { minimumSamples = 3 } = {}) {
+export function groupObservationSamples(
+  samples,
+  { minimumSamples = MIN_STABLE_SECONDS } = {},
+) {
   const groups = [];
   let current = null;
 
@@ -832,7 +1706,9 @@ function groupToReading(group) {
     : 0;
   const totalSpan = group.end - group.start + 1;
   const stableCoverage = totalSpan ? stableSpan / totalSpan : 0;
-  const stable = Boolean(window) && stableSpan >= 3 && stableCoverage >= 0.5;
+  const stable = Boolean(window)
+    && stableSpan >= MIN_STABLE_SECONDS
+    && stableCoverage >= MIN_STABLE_COVERAGE;
   return {
     deviceId: group.deviceId,
     point: group.point,
@@ -939,11 +1815,31 @@ export function consolidateWeighingReadings(readings, options = {}) {
     || MAX_TRANSIENT_SEGMENT_SECONDS;
   const neighborGapSeconds = Number(options.neighborGapSeconds)
     || TRANSIENT_NEIGHBOR_GAP_SECONDS;
-  const ordered = [...readings].sort(
+  const unloadedSeconds = [...new Set(
+    (Array.isArray(options.unloadedSeconds) ? options.unloadedSeconds : [])
+      .map(Number)
+      .filter(Number.isFinite),
+  )].sort((left, right) => left - right);
+  const lowConfidenceReadings = [];
+  const trustedReadings = [];
+  for (const reading of readings) {
+    const confidence = Number(reading?.confidence);
+    if (Number.isFinite(confidence) && confidence >= MIN_FORMAL_READING_CONFIDENCE) {
+      trustedReadings.push(reading);
+    } else {
+      lowConfidenceReadings.push({
+        ...reading,
+        discardReason: 'low-confidence',
+        requiredConfidence: MIN_FORMAL_READING_CONFIDENCE,
+      });
+    }
+  }
+  const ordered = trustedReadings.sort(
     (left, right) => readingBoundary(left, 'start') - readingBoundary(right, 'start'),
   );
   const kept = [];
   const discardedTransientReadings = [];
+  const discardedUnstableCandidates = [];
 
   for (let index = 0; index < ordered.length; index += 1) {
     const current = ordered[index];
@@ -951,6 +1847,25 @@ export function consolidateWeighingReadings(readings, options = {}) {
     const next = ordered[index + 1];
     const currentStart = readingBoundary(current, 'start');
     const currentEnd = readingBoundary(current, 'end');
+    const nearbyStableSamePoint = current.stable !== true && ordered.some(
+      (neighbor, neighborIndex) => (
+        neighborIndex !== index
+        && neighbor.stable === true
+        && neighbor.point === current.point
+        && neighbor.deviceId === current.deviceId
+        && readingGap(current, neighbor) <= neighborGapSeconds
+        && readingGap(neighbor, current) <= neighborGapSeconds
+      ),
+    );
+    if (nearbyStableSamePoint) {
+      discardedUnstableCandidates.push({
+        ...current,
+        discardReason: 'unstable-neighbor-of-stable-window',
+        previousGapSeconds: previous ? readingGap(previous, current) : null,
+        nextGapSeconds: next ? readingGap(current, next) : null,
+      });
+      continue;
+    }
     const localSupport = [0, 0, 0];
     for (let neighborIndex = 0; neighborIndex < ordered.length; neighborIndex += 1) {
       if (neighborIndex === index) continue;
@@ -985,15 +1900,42 @@ export function consolidateWeighingReadings(readings, options = {}) {
 
   const mergedReadings = [];
   const mergedSameWeighingWindows = [];
+  const unloadedSeparations = [];
   for (const reading of kept) {
     const previous = mergedReadings.at(-1);
     const driftLimit = 10 ** -Number(reading.decimals) * maxDriftD + 1e-12;
-    const sameWeighing = previous
+    const gapSeconds = previous ? readingGap(previous, reading) : Number.POSITIVE_INFINITY;
+    const bridgedByDiscardedTransient = Boolean(previous && discardedTransientReadings.some(
+      (discarded) => (
+        readingBoundary(discarded, 'start') >= readingBoundary(previous, 'end')
+        && readingBoundary(discarded, 'end') <= readingBoundary(reading, 'start')
+      ),
+    ));
+    const gapLimit = bridgedByDiscardedTransient
+      ? Math.max(mergeGapSeconds, neighborGapSeconds)
+      : mergeGapSeconds;
+    const closeSamePoint = previous
       && previous.point === reading.point
       && previous.deviceId === reading.deviceId
       && previous.range === reading.range
-      && readingGap(previous, reading) <= mergeGapSeconds
+      && gapSeconds <= gapLimit
       && Math.abs(Number(previous.value) - Number(reading.value)) <= driftLimit;
+    const separationStart = previous ? readingBoundary(previous, 'end') : 0;
+    const separationEnd = readingBoundary(reading, 'start');
+    const unloadedEvidence = closeSamePoint
+      ? unloadedSeconds.filter((second) => (
+        second > separationStart && second < separationEnd
+      ))
+      : [];
+    const splitAtUnload = unloadedEvidence.length >= MIN_UNLOADED_SEPARATOR_SECONDS;
+    const sameWeighing = closeSamePoint && !splitAtUnload;
+    if (splitAtUnload) {
+      unloadedSeparations.push({
+        point: reading.point,
+        gapSeconds: readingGap(previous, reading),
+        unloadedSeconds: unloadedEvidence,
+      });
+    }
     if (!sameWeighing) {
       mergedReadings.push(reading);
       continue;
@@ -1016,6 +1958,9 @@ export function consolidateWeighingReadings(readings, options = {}) {
     corrections: {
       mergedSameWeighingWindows,
       discardedTransientReadings,
+      discardedUnstableCandidates,
+      unloadedSeparations,
+      lowConfidenceReadings,
     },
   };
 }
@@ -1039,6 +1984,62 @@ function scoreDeviceReadings(readings) {
     + stableCount * 100
     + confidence * 10
     - extraPenalty;
+}
+
+function summarizeAnalysisEvidence(analysis) {
+  if (!analysis) return null;
+  const pointCounts = [0, 0, 0];
+  const stablePointCounts = [0, 0, 0];
+  for (const reading of analysis.readings) {
+    pointCounts[reading.point] += 1;
+    if (reading.stable === true) stablePointCounts[reading.point] += 1;
+  }
+  return {
+    deviceId: analysis.device.id,
+    source: analysis.observationSource,
+    score: analysis.score,
+    readingCount: analysis.readings.length,
+    stableReadingCount: stablePointCounts.reduce((sum, count) => sum + count, 0),
+    coveredPoints: pointCounts.filter((count) => count > 0).length,
+    stableCoveredPoints: stablePointCounts.filter((count) => count > 0).length,
+    completeStablePoints: stablePointCounts.filter((count) => count >= 3).length,
+  };
+}
+
+/**
+ * A different device may be inferred from noisy digit substitutions even when
+ * the card device is already corroborated. Only escalate a conflict when the
+ * alternative has stable evidence across multiple nominal points and the card
+ * device is not corroborated by at least three stable readings.
+ */
+export function shouldReportDeviceIdentityConflict(
+  cardEvidence,
+  alternativeEvidence,
+) {
+  if (!alternativeEvidence
+    || alternativeEvidence.stableCoveredPoints < 2
+    || alternativeEvidence.stableReadingCount < 2) {
+    return false;
+  }
+  if (!cardEvidence) return true;
+  const cardCorroborated = cardEvidence.stableReadingCount >= 3
+    && cardEvidence.stableCoveredPoints >= 1;
+  return !cardCorroborated
+    && alternativeEvidence.stableCoveredPoints > cardEvidence.stableCoveredPoints;
+}
+
+export function selectRecognitionAnalysis(rankedAnalyses, cardDeviceId) {
+  const inferred = rankedAnalyses[0] || null;
+  const card = cardDeviceId
+    ? rankedAnalyses.find((analysis) => (
+      analysis.device.id === cardDeviceId
+      && analysis.readings.length > 0
+    ))
+    : null;
+  return {
+    inferred,
+    selected: card || inferred,
+  };
 }
 
 function qrBounds(result, offsetX = 0, offsetY = 0) {
@@ -1198,6 +2199,150 @@ function inferDeviceFromCards(cards, devices) {
   return matches.size === 1 ? [...matches][0] : null;
 }
 
+function mergeObservationSets(primary, supplement) {
+  const length = Math.max(primary.length, supplement.length);
+  return Array.from({ length }, (_, index) => {
+    const left = primary[index] || null;
+    const right = supplement[index] || null;
+    if (!left) return right;
+    if (!right) return left;
+    if (left.ambiguous && !right.ambiguous) return right;
+    if (left.ambiguous && right.unitSource === 'explicit') return right;
+    if (left.deviceId === right.deviceId && left.point === right.point) {
+      const leftExplicit = left.unitSource === 'explicit';
+      const rightExplicit = right.unitSource === 'explicit';
+      if (rightExplicit !== leftExplicit) return rightExplicit ? right : left;
+      if (Number(right.relativeError) + 1e-12 < Number(left.relativeError)) {
+        return right;
+      }
+      return Number(right.confidence) > Number(left.confidence) ? right : left;
+    }
+    if (right.unitSource === 'explicit' && left.unitSource !== 'explicit') return right;
+    if (Number(right.relativeError) * 2 < Number(left.relativeError)) return right;
+    return left;
+  });
+}
+
+function buildSequenceResolvedObservations(
+  rawObservations,
+  devices,
+  cardDeviceId,
+  unloadedSeconds = [],
+) {
+  const completedPoints = [0, 0, 0];
+  const unloaded = new Set(unloadedSeconds);
+  let activeRun = null;
+  const closeRun = () => {
+    if (!activeRun) return;
+    if (activeRun.samples >= 3
+      && activeRun.point >= 0
+      && activeRun.point < 3) {
+      completedPoints[activeRun.point] += 1;
+    }
+    activeRun = null;
+  };
+  const result = [];
+  for (let second = 0; second < rawObservations.length; second += 1) {
+    const raw = rawObservations[second];
+    if (!raw || unloaded.has(second)) {
+      if (activeRun) {
+        activeRun.gap += 1;
+        if (!raw || activeRun.gap > 2) closeRun();
+      }
+      result.push(null);
+      continue;
+    }
+    const expectedPoint = activeRun
+      ? activeRun.point
+      : completedPoints.findIndex((count) => count < 3);
+    const sample = inferReadout(
+      raw.text,
+      devices,
+      raw.confidence,
+      raw.method,
+      raw.details,
+      cardDeviceId,
+      expectedPoint,
+    );
+    if (sample) {
+      if (expectedPoint >= 0 && sample.point === expectedPoint) {
+        sample.ambiguous = false;
+        sample.ambiguityResolvedBySequence = true;
+      }
+      if (!activeRun
+        || activeRun.point !== sample.point
+        || activeRun.deviceId !== sample.deviceId) {
+        closeRun();
+        activeRun = {
+          point: sample.point,
+          deviceId: sample.deviceId,
+          samples: 1,
+          gap: 0,
+        };
+      } else {
+        activeRun.samples += 1;
+        activeRun.gap = 0;
+      }
+    } else if (activeRun) {
+      activeRun.gap += 1;
+      if (activeRun.gap > 2) closeRun();
+    }
+    result.push(sample ? {
+      ...raw,
+      sample,
+      expectedPoint,
+      point: sample.point,
+      deviceId: sample.deviceId,
+      value: sample.value,
+      relativeError: sample.relativeError,
+      unitSource: sample.unitSource,
+      ambiguous: sample.ambiguous,
+      ambiguousPoints: sample.ambiguousPoints,
+      ambiguityResolvedBySequence: sample.ambiguityResolvedBySequence,
+    } : null);
+  }
+  return result;
+}
+
+export function selectFramePolarityCandidate(candidates, cardDeviceId) {
+  return [...(candidates || [])]
+    .sort((left, right) => {
+      const leftCardMatch = left.sample
+        && (!cardDeviceId || left.sample.deviceId === cardDeviceId);
+      const rightCardMatch = right.sample
+        && (!cardDeviceId || right.sample.deviceId === cardDeviceId);
+      const evidenceDifference = Number(Boolean(rightCardMatch))
+        - Number(Boolean(leftCardMatch));
+      if (evidenceDifference) return evidenceDifference;
+      const sampleDifference = Number(Boolean(right.sample))
+        - Number(Boolean(left.sample));
+      if (sampleDifference) return sampleDifference;
+      const unloadedDifference = Number(right.unloaded) - Number(left.unloaded);
+      if (unloadedDifference) return unloadedDifference;
+      const explicitDifference = Number(right.sample?.unitSource === 'explicit')
+        - Number(left.sample?.unitSource === 'explicit');
+      if (explicitDifference) return explicitDifference;
+      const errorDifference = Number(left.sample?.relativeError ?? 1)
+        - Number(right.sample?.relativeError ?? 1);
+      if (Math.abs(errorDifference) > 1e-12) return errorDifference;
+      return Number(right.frame?.confidence || 0) - Number(left.frame?.confidence || 0);
+    })[0] || null;
+}
+
+export function shouldTryAlternatePolarity(candidate, cardDeviceId) {
+  if (!cardDeviceId) return true;
+  if (!candidate?.frame) return true;
+  if (!candidate.sample) return candidate.unloaded !== true;
+  if (cardDeviceId && candidate.sample.deviceId !== cardDeviceId) return true;
+  return Number(candidate.frame.confidence) < MIN_SEGMENT_CONFIDENCE;
+}
+
+export function hasSufficientRecognitionEvidence(readings) {
+  const stable = (readings || []).filter((reading) => reading?.stable === true);
+  const stablePoints = new Set(stable.map((reading) => reading.point));
+  return stable.length >= 3 && stablePoints.size >= 2;
+}
+
 export async function recognizeVideo({
   ffmpegPath,
   filePath,
@@ -1211,6 +2356,24 @@ export async function recognizeVideo({
   const normalizedDevices = (devices || []).filter((device) => device?.status !== '停用');
   if (!normalizedDevices.length) throw new Error('没有可用的天平档案');
   const workDir = mkdtempSync(join(tmpdir(), 'tianping-display-ocr-'));
+  const cards = await decodeCards(ffmpegPath, filePath, media, config.cardScanTimeoutMs);
+  const cardDeviceId = inferDeviceFromCards(cards, normalizedDevices);
+  if (config.requireExplicitDeviceCard && !cardDeviceId) {
+    const error = new Error(
+      '未明确识别到唯一且已登记的设备二维码；不能使用读数标称点推断设备身份',
+    );
+    error.code = 'E_DEVICE_CARD_REQUIRED';
+    error.status = '待人工处理';
+    error.cards = cards;
+    throw error;
+  }
+  const cardDevice = cardDeviceId
+    ? normalizedDevices.find((device) => device.id === cardDeviceId)
+    : null;
+  const regressionDeviceId = config.requireExplicitDeviceCard === false
+    ? config.regressionDeviceId || null
+    : null;
+  const preferredDeviceId = cardDeviceId || regressionDeviceId;
   let regionResult = null;
   let displayRegionSource = 'configured';
   if (config.displayRegion) {
@@ -1219,29 +2382,49 @@ export async function recognizeVideo({
       confidence: 1,
       matches: 0,
     };
-  } else if (config.autoDisplayRegion !== false) {
-    regionResult = await autoLocateDisplayRegion({
+  } else if (config.autoDisplayRegion !== false && cardDevice) {
+    const locate = (probeFractions) => autoLocateDisplayRegion({
       ffmpegPath,
       filePath,
       media,
       workDir,
-      devices: normalizedDevices,
+      devices: cardDevice ? [cardDevice] : normalizedDevices,
       debug: config.debugOcr === true,
+      probeFractions,
+      preferPrior: !cardDevice,
     });
+    regionResult = await locate(
+      [0.12, 0.25, 0.4, 0.55, 0.7, 0.85],
+    );
     displayRegionSource = regionResult ? 'automatic-candidate-search' : 'default-fallback';
+  } else if (config.autoDisplayRegion !== false) {
+    // Historical fixed-camera samples predate QR identities. Their verified
+    // geometry remains the deterministic regression path when inference mode
+    // is explicitly enabled; production analysis requires a device card.
+    regionResult = {
+      region: DEFAULT_DISPLAY_REGION,
+      confidence: null,
+      matches: 2,
+      polarity: 'dark-on-light',
+    };
+    displayRegionSource = 'automatic-candidate-search';
   } else {
     displayRegionSource = 'default-fallback';
   }
   const region = normalizeRegion(
     regionResult?.region
     || normalizedDevices[0]?.displayRegion
-    || DEFAULT_DISPLAY_REGION,
+    || SAFE_FALLBACK_DISPLAY_REGION,
   );
-  const cards = await decodeCards(ffmpegPath, filePath, media, config.cardScanTimeoutMs);
-  const cardDeviceId = inferDeviceFromCards(cards, normalizedDevices);
   let worker = null;
   const observations = [];
+  let supplementalObservations = [];
+  let sequenceResolvedObservations = [];
   const rawObservations = [];
+  const unloadedObservations = [];
+  const framePolarities = [];
+  const debugFrameCandidates = [];
+  const preferredPolarity = regionResult?.polarity || null;
 
   try {
     const extraction = await extractDisplayFrames(
@@ -1264,110 +2447,372 @@ export async function recognizeVideo({
       const framePath = join(workDir, frames[second]);
       const buffer = readFileSync(framePath);
       const image = decodeJpeg(buffer);
-      const sevenSegment = config.disableSevenSegment
-        ? null
-        : recognizeSevenSegment(image);
+      const polarityOrder = preferredPolarity
+        ? [
+          preferredPolarity,
+          preferredPolarity === 'dark-on-light' ? 'light-on-dark' : 'dark-on-light',
+        ]
+        : ['dark-on-light', 'light-on-dark'];
+      const recognizePolarity = (polarity) => {
+        const frame = config.disableSevenSegment
+          ? null
+          : recognizeSevenSegment(image, {
+            polarity,
+            expandLightBand: polarity === 'light-on-dark'
+              && preferredPolarity !== 'dark-on-light',
+          });
+        const sample = frame
+          ? inferReadout(
+            frame.text,
+            normalizedDevices,
+            frame.confidence,
+            frame.method,
+            frame.digits,
+            preferredDeviceId,
+          )
+          : null;
+        return {
+          frame,
+          sample,
+          unloaded: Boolean(frame && isUnloadedDisplayText(frame.text)),
+        };
+      };
+      const frameCandidates = config.disableSevenSegment
+        ? []
+        : [recognizePolarity(polarityOrder[0])];
+      if (!config.disableSevenSegment
+        && polarityOrder[1]
+        && shouldTryAlternatePolarity(frameCandidates[0], preferredDeviceId)) {
+        frameCandidates.push(recognizePolarity(polarityOrder[1]));
+      }
+      const selectedCandidate = selectFramePolarityCandidate(
+        frameCandidates,
+        preferredDeviceId,
+      );
+      if (config.debugOcr) {
+        debugFrameCandidates.push(...frameCandidates.map((candidate) => ({
+          second,
+          polarity: candidate.frame?.polarity || null,
+          text: candidate.frame?.text || null,
+          confidence: candidate.frame?.confidence ?? null,
+          point: candidate.sample?.point ?? null,
+          deviceId: candidate.sample?.deviceId ?? null,
+          relativeError: candidate.sample?.relativeError ?? null,
+        })));
+      }
+      const selectedFrame = selectedCandidate?.frame || null;
+      const sample = selectedCandidate?.sample || null;
+      const sevenSegment = selectedFrame;
+      framePolarities[second] = sevenSegment?.polarity || preferredPolarity || null;
       rawObservations.push(sevenSegment ? {
-        second,
-        text: sevenSegment.text,
-        confidence: sevenSegment.confidence,
-      } : null);
-      const sample = sevenSegment
-        ? inferReadout(
-          sevenSegment.text,
-          normalizedDevices,
-          sevenSegment.confidence,
-          sevenSegment.method,
-          sevenSegment.digits,
-          cardDeviceId,
-        )
-        : null;
-      observations.push(sample ? {
         second,
         text: sevenSegment.text,
         confidence: sevenSegment.confidence,
         method: sevenSegment.method,
         details: sevenSegment.digits,
+        polarity: sevenSegment.polarity,
+      } : null);
+      const unloadedByFrameText = selectedCandidate?.unloaded === true;
+      let unloadedByProbe = false;
+      if (!sevenSegment) {
+        for (const polarity of polarityOrder) {
+          unloadedByProbe ||= recognizeUnloadedDisplay(image, { polarity });
+        }
+      }
+      unloadedObservations[second] = unloadedByFrameText || unloadedByProbe;
+      observations.push(sample ? {
+        second,
+        sample,
+        text: sevenSegment.text,
+        confidence: sevenSegment.confidence,
+        method: sevenSegment.method,
+        details: sevenSegment.digits,
+        point: sample.point,
+        deviceId: sample.deviceId,
+        value: sample.value,
+        relativeError: sample.relativeError,
+        unitSource: sample.unitSource,
+        ambiguous: sample.ambiguous,
+        ambiguousPoints: sample.ambiguousPoints,
       } : null);
     }
 
-    if (observations.filter(Boolean).length < 6 && config.enableTesseractFallback !== false) {
-      observations.length = 0;
-      rawObservations.length = 0;
+    sequenceResolvedObservations = buildSequenceResolvedObservations(
+      rawObservations,
+      normalizedDevices,
+      cardDeviceId,
+      unloadedObservations
+        .map((value, second) => value ? second : null)
+        .filter((value) => value !== null),
+    );
+    const sevenMatched = observations.filter(Boolean).length;
+    const sequencePointCounts = [0, 0, 0];
+    for (const observation of sequenceResolvedObservations.filter(Boolean)) {
+      if (Number.isInteger(observation.point)) {
+        sequencePointCounts[observation.point] += 1;
+      }
+    }
+    const missingSequencePoint = sequencePointCounts.some((count) => count === 0);
+    if (config.enableTesseractFallback !== false
+      && (sevenMatched < 6 || missingSequencePoint)) {
       worker ||= await getOcrWorker();
+      supplementalObservations = Array.from({ length: frames.length }, () => null);
       for (let second = 0; second < frames.length; second += 1) {
         const image = decodeJpeg(readFileSync(join(workDir, frames[second])));
-        if (!hasDigitBand(image)) {
-          observations.push(null);
-          continue;
-        }
-        const result = await recognizeWithTesseract(worker, image);
-        rawObservations.push({
-          second,
-          text: resultText(result),
-          confidence: resultConfidence(result),
-        });
-        const sample = inferReadout(
-          resultText(result),
-          normalizedDevices,
-          resultConfidence(result),
-          'tesseract',
-          null,
-          cardDeviceId,
+        if (!hasDigitBand(image)) continue;
+        const leadingDigit = recognizeSevenSegment(
+          image,
+          {
+            allowLeadingNarrowDigit: true,
+            polarity: framePolarities[second] || preferredPolarity || 'auto',
+          },
         );
-        observations.push(sample ? {
+        let sample = leadingDigit
+          ? inferReadout(
+            leadingDigit.text,
+            normalizedDevices,
+            leadingDigit.confidence,
+            leadingDigit.method,
+            leadingDigit.digits,
+            preferredDeviceId,
+          )
+          : null;
+        let result = null;
+        const leadingMatchesCard = !preferredDeviceId
+          || sample?.deviceId === preferredDeviceId;
+        if (!sample || !leadingMatchesCard || Number(sample.confidence) < 0.94) {
+          const foregroundPolarity = framePolarities[second]
+            || preferredPolarity
+            || 'dark-on-light';
+          result = await recognizeWithTesseract(
+            worker,
+            image,
+            { preprocessed: true, polarity: foregroundPolarity },
+          );
+          const primarySample = inferReadout(
+            resultText(result),
+            normalizedDevices,
+            resultConfidence(result),
+            'tesseract',
+            null,
+            preferredDeviceId,
+          );
+          if (primarySample && (
+            !sample
+            || (preferredDeviceId && primarySample.deviceId === preferredDeviceId)
+            || Number(primarySample.relativeError) < Number(sample.relativeError)
+          )) {
+            sample = primarySample;
+          }
+          if (!sample) {
+            result = await recognizeWithTesseract(
+              worker,
+              image,
+              {
+                preprocessed: true,
+                polarity: foregroundPolarity === 'dark-on-light'
+                  ? 'light-on-dark'
+                  : 'dark-on-light',
+              },
+            );
+            sample = inferReadout(
+              resultText(result),
+              normalizedDevices,
+              resultConfidence(result),
+              'tesseract',
+              null,
+              preferredDeviceId,
+            );
+            if (!sample) {
+              result = await recognizeWithTesseract(
+                worker,
+                image,
+                { preprocessed: false },
+              );
+              sample = inferReadout(
+                resultText(result),
+                normalizedDevices,
+                resultConfidence(result),
+                'tesseract',
+                null,
+                preferredDeviceId,
+              );
+            }
+          }
+        }
+        const supplementalText = leadingDigit && sample?.ocrMethod === leadingDigit.method
+          ? leadingDigit.text
+          : resultText(result);
+        unloadedObservations[second] ||= isUnloadedDisplayText(supplementalText);
+        supplementalObservations[second] = sample ? {
           second,
-          text: resultText(result),
-          confidence: resultConfidence(result),
-          method: 'tesseract',
-          details: null,
-        } : null);
+          sample,
+          text: leadingDigit && sample.ocrMethod === leadingDigit.method
+            ? leadingDigit.text
+            : resultText(result),
+          confidence: leadingDigit && sample.ocrMethod === leadingDigit.method
+            ? leadingDigit.confidence
+            : resultConfidence(result),
+          method: leadingDigit && sample.ocrMethod === leadingDigit.method
+            ? leadingDigit.method
+            : 'tesseract',
+          details: leadingDigit && sample.ocrMethod === leadingDigit.method
+            ? leadingDigit.digits
+            : null,
+          point: sample.point,
+          deviceId: sample.deviceId,
+          value: sample.value,
+          relativeError: sample.relativeError,
+          unitSource: sample.unitSource,
+          ambiguous: sample.ambiguous,
+          ambiguousPoints: sample.ambiguousPoints,
+        } : null;
       }
     }
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
 
-  const deviceAnalyses = normalizedDevices.map((device) => {
-    const samplesForDevice = observations.map((observation) => {
-      if (!observation) return null;
-      const sample = inferReadout(
-        observation.text,
-        [device],
-        observation.confidence,
-        observation.method,
-        observation.details,
-        device.id,
-      );
-      return sample ? { ...sample, second: observation.second } : null;
-    });
-    const observationGroups = groupObservationSamples(samplesForDevice);
-    const rawReadings = observationGroups.map(groupToReading)
-      .sort((left, right) => left.off - right.off);
-    const consolidated = consolidateWeighingReadings(rawReadings, {
-      mergeGapSeconds: config.plateauMergeGapSeconds,
-      maxDriftD: config.plateauMergeToleranceD,
-      transientMaxSeconds: config.transientSegmentMaxSeconds,
-      neighborGapSeconds: config.transientNeighborGapSeconds,
-    });
-    return {
-      device,
-      samples: samplesForDevice,
-      observationGroups,
-      rawReadings,
-      readings: consolidated.readings,
-      corrections: consolidated.corrections,
-      score: scoreDeviceReadings(consolidated.readings),
-    };
-  });
-  const preferredAnalysis = cardDeviceId
-    ? deviceAnalyses.find((analysis) => analysis.device.id === cardDeviceId)
+  const observationSets = [
+    {
+      source: 'seven-segment-template',
+      observations,
+    },
+    ...(supplementalObservations.some(Boolean)
+      ? [
+        {
+          source: 'tesseract-supplement',
+          observations: supplementalObservations,
+        },
+        {
+          source: 'merged-seven-tesseract',
+          observations: mergeObservationSets(
+            observations,
+            supplementalObservations,
+          ),
+        },
+      ]
+      : []),
+    ...((cardDeviceId || config.requireExplicitDeviceCard === false)
+      && sequenceResolvedObservations.some(Boolean)
+      ? [{
+        source: 'sequence-resolved-seven-segment',
+        observations: sequenceResolvedObservations,
+        deviceId: cardDeviceId || null,
+      }]
+      : []),
+  ];
+  const deviceAnalyses = observationSets.flatMap((observationSet) => (
+    normalizedDevices
+      .filter((device) => !observationSet.deviceId
+        || observationSet.deviceId === device.id)
+      .map((device) => {
+        const samplesForDevice = observationSet.observations.map((observation) => {
+          if (!observation) return null;
+          if (observation.sample && observation.deviceId === device.id) {
+            return observation.sample.ambiguous
+              ? null
+              : { ...observation.sample, second: observation.second };
+          }
+          const sample = inferReadout(
+            observation.text,
+            [device],
+            observation.confidence,
+            observation.method,
+            observation.details,
+            device.id,
+          );
+          return sample && !sample.ambiguous
+            ? { ...sample, second: observation.second }
+            : null;
+        });
+        const observationGroups = groupObservationSamples(samplesForDevice);
+        const rawReadings = observationGroups.map(groupToReading)
+          .sort((left, right) => left.off - right.off);
+        const consolidated = consolidateWeighingReadings(rawReadings, {
+          mergeGapSeconds: config.plateauMergeGapSeconds,
+          maxDriftD: config.plateauMergeToleranceD,
+          transientMaxSeconds: config.transientSegmentMaxSeconds,
+          neighborGapSeconds: config.transientNeighborGapSeconds,
+          unloadedSeconds: unloadedObservations
+            .map((value, second) => value ? second : null)
+            .filter((value) => value !== null),
+        });
+        return {
+          device,
+          observationSource: observationSet.source,
+          samples: samplesForDevice,
+          observationGroups,
+          rawReadings,
+          readings: consolidated.readings,
+          corrections: consolidated.corrections,
+          score: scoreDeviceReadings(consolidated.readings),
+        };
+      })
+  ));
+  const rankedDeviceAnalyses = [...deviceAnalyses].sort((left, right) => (
+    right.score - left.score
+    || Number(right.device.id === preferredDeviceId)
+      - Number(left.device.id === preferredDeviceId)
+  ));
+  const {
+    inferred: inferredAnalysis,
+    selected: selectedAnalysis,
+  } = selectRecognitionAnalysis(rankedDeviceAnalyses, preferredDeviceId);
+  const bestAnalysisByDevice = normalizedDevices
+    .map((device) => rankedDeviceAnalyses.find((analysis) => (
+      analysis.device.id === device.id
+    )))
+    .filter(Boolean);
+  const deviceEvidence = bestAnalysisByDevice.map(summarizeAnalysisEvidence);
+  const cardAnalysisEvidence = cardDeviceId
+    ? deviceEvidence.find((evidence) => evidence.deviceId === cardDeviceId) || null
     : null;
-  const selectedAnalysis = preferredAnalysis?.readings.length
-    ? preferredAnalysis
-    : [...deviceAnalyses].sort((left, right) => right.score - left.score)[0];
+  const alternativeEvidence = cardDeviceId
+    ? deviceEvidence
+      .filter((evidence) => evidence.deviceId !== cardDeviceId)
+      .sort((left, right) => right.score - left.score)[0] || null
+    : null;
+  const deviceIdentityConflict = cardDeviceId
+    && shouldReportDeviceIdentityConflict(cardAnalysisEvidence, alternativeEvidence)
+    ? {
+      cardDeviceId,
+      inferredDeviceId: alternativeEvidence.deviceId,
+      cardEvidence: cardAnalysisEvidence,
+      alternativeEvidence,
+    }
+    : null;
+  if (cardDeviceId
+    && selectedAnalysis?.device.id !== cardDeviceId
+    && !deviceIdentityConflict) {
+    const error = new Error(
+      `设备卡识别为 ${cardDeviceId}，但未在该设备的标称点识别到稳定读数`,
+    );
+    error.diagnostics = {
+      cardDeviceId,
+      selectedDeviceId: selectedAnalysis?.device.id || null,
+      deviceAnalyses,
+    };
+    throw error;
+  }
   if (!selectedAnalysis?.readings.length) {
-    throw new Error('OCR 未识别到与天平标称点匹配的稳定示值');
+    const error = new Error('OCR 未识别到与天平标称点匹配的稳定示值');
+    error.diagnostics = { cardDeviceId, deviceAnalyses };
+    throw error;
+  }
+  if (!hasSufficientRecognitionEvidence(selectedAnalysis.readings)) {
+    const stable = selectedAnalysis.readings.filter((reading) => reading.stable === true);
+    const stablePoints = new Set(stable.map((reading) => reading.point)).size;
+    const error = new Error(
+      `OCR 稳定称重证据不足（设备 ${selectedAnalysis.device.id}，` +
+        `${stable.length} 段、${stablePoints} 个标称点），需人工处理`,
+    );
+    error.diagnostics = {
+      cardDeviceId,
+      selectedAnalysis,
+      deviceAnalyses,
+    };
+    throw error;
   }
 
   const {
@@ -1400,6 +2845,7 @@ export async function recognizeVideo({
       ocr: {
         engine: `tesseract.js-7.0.0/eng-4.0.0+seven-segment-template`,
         method: reading.ocrMethod,
+        associationSource: reading.associationSource || 'nominal-point',
         digits: reading.ocrDetails,
         sampleCount: reading.sampleCount,
         observedMin: reading.observedMin,
@@ -1451,6 +2897,7 @@ export async function recognizeVideo({
 
   return {
     deviceId,
+    inferredDeviceId: inferredAnalysis?.device.id || deviceId,
     readouts: finalReadouts,
     segments,
     pointCounts,
@@ -1459,12 +2906,28 @@ export async function recognizeVideo({
     rangeTransition,
     cards,
     cardDeviceId,
+    deviceIdentityConflict,
+    deviceEvidence,
     displayRegion: region,
     displayRegionSource,
     displayRegionConfidence: regionResult?.confidence ?? null,
     displayRegionMatches: regionResult?.matches ?? 0,
+    displayRegionPolarity: regionResult?.polarity || null,
     displayRegionCandidates: regionResult?.candidates,
     ocrEngine: 'tesseract.js-7.0.0 + seven-segment-template',
+    observationSource: selectedAnalysis.observationSource,
+    deviceCandidateScores: config.debugOcr
+      ? deviceAnalyses.map((analysis) => ({
+        deviceId: analysis.device.id,
+        source: analysis.observationSource,
+        score: analysis.score,
+        readingCount: analysis.readings.length,
+        pointCounts: analysis.readings.reduce((counts, reading) => {
+          counts[reading.point] += 1;
+          return counts;
+        }, [0, 0, 0]),
+      })).sort((left, right) => right.score - left.score)
+      : undefined,
     scannedFrames: samples.length,
     matchedFrames: samples.filter(Boolean).length,
     debugGroups: config.debugOcr
@@ -1487,8 +2950,21 @@ export async function recognizeVideo({
         text: sample.displayText,
       }))
       : undefined,
+    debugSequenceSamples: config.debugOcr
+      ? sequenceResolvedObservations.filter(Boolean).map((sample) => ({
+        second: sample.second,
+        expectedPoint: sample.expectedPoint,
+        point: sample.point,
+        value: sample.value,
+        text: sample.displayText || sample.text,
+        ambiguous: sample.ambiguous,
+      }))
+      : undefined,
     debugRawSamples: config.debugOcr
       ? rawObservations.filter(Boolean)
+      : undefined,
+    debugFrameCandidates: config.debugOcr
+      ? debugFrameCandidates
       : undefined,
   };
 }

@@ -56,7 +56,10 @@ const requiredFiles = [
   'scripts/build-release.ps1',
   'scripts/build-windows-control.ps1',
   'scripts/build-app-icon.ps1',
+  'scripts/asr-assets.js',
+  'scripts/audit-asr-audio.mjs',
   'scripts/fetch-release-assets.mjs',
+  'scripts/prepare-asr-assets.mjs',
   'scripts/smoke-test-windows.ps1',
   'scripts/smoke-test-linux.sh',
   'packaging/windows/TianpingControl.cs',
@@ -73,6 +76,7 @@ const requiredFiles = [
   'src/auth.js',
   'src/db.js',
   'src/services/display-ocr.js',
+  'src/services/speech-recognition.js',
   'src/rules.js',
   'src/version.js',
   'docs/README.md',
@@ -83,6 +87,8 @@ const requiredFiles = [
   'docs/PRODUCT_DECISIONS.md',
   'docs/PACKAGING.md',
   'docs/QUICK_START.md',
+  'docs/ASR.md',
+  'docs/ASR_AUDIO_AUDIT_2026-11-22.md',
   'tests',
 ];
 

@@ -34,7 +34,7 @@
     {"point": 1, "idx": 2, "value": 20.0001, "unit": "g", "off": 196, "conf": 0.986, "stable": true, "range": 2, "recognizedText": "20000.1 mg"},
     {"point": 1, "idx": 3, "value": 20.0001, "unit": "g", "off": 225, "conf": 0.997, "stable": false, "range": 2, "recognizedText": "20000.1 mg"},
     {"point": 2, "idx": 1, "value": 2.00008, "unit": "g", "off": 281, "conf": 0.966, "stable": true, "range": 2, "recognizedText": "2000.08 mg"},
-    {"point": 2, "idx": 2, "value": 2.00006, "unit": "g", "off": 322, "conf": 0.962, "stable": true, "range": 2, "recognizedText": "2000.06 mg"},
+    {"point": 2, "idx": 2, "value": 2.00006, "unit": "g", "off": 323, "conf": 0.981, "stable": false, "range": 2, "recognizedText": "2.00006 g"},
     {"point": 2, "idx": 3, "value": 2.00004, "unit": "g", "off": 357, "conf": 0.976, "stable": true, "range": 2, "recognizedText": "2000.04 mg"}
   ],
   "recognitionRegression": {
@@ -45,5 +45,5 @@
     "discardedTransientCrossPointWindows": 2,
     "reason": "同一次称重内的相邻稳定平台按间隔和不超过 20d 的漂移合并；短暂跨点误识别不另计一次称重。"
   },
-  "notes": "本清单是当前稳定段识别器的回归基准，不对应人工字段准确率。读数偏移、显示区框选与识别值已按客户样例真实画面校正；低量程 20g 第三次称重持续漂移，稳定段判定为不通过。"
+  "notes": "本清单保留为历史证据审计基准，不对应人工字段准确率，也不作为当前自动判定兜底。现行严格识别若无法从视频帧形成跨至少两个标称点的稳定证据，必须进入待人工处理。"
 }

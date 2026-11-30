@@ -7,6 +7,7 @@ import {
   mkdirSync,
   openSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   statfsSync,
@@ -26,11 +27,17 @@ import {
   uniqueFilename
 } from '../db.js';
 import { HttpError } from '../auth.js';
-import { inspectVideoMetadata } from './analyzer.js';
+import {
+  MAX_VIDEO_BYTES,
+  VIDEO_EXTENSIONS,
+  inspectVideoMetadata,
+  mediaNeedsTranscode,
+  transcodeVideoForCompatibility,
+} from './analyzer.js';
 import { isValidDateTimeMinute } from '../time.js';
 
-const MAX_UPLOAD_BYTES = 500 * 1024 * 1024;
-const ALLOWED_EXTENSIONS = new Set(['.mp4', '.mov']);
+const MAX_UPLOAD_BYTES = MAX_VIDEO_BYTES;
+const ALLOWED_EXTENSIONS = new Set(VIDEO_EXTENSIONS);
 const MAX_CHUNK_BYTES = 16 * 1024 * 1024;
 
 function megabytes(bytes) {
@@ -95,13 +102,22 @@ export class UploadService {
     const extension = path.extname(fileName).toLowerCase();
 
     if (!fileName || !ALLOWED_EXTENSIONS.has(extension)) {
-      throw new HttpError(415, 'UNSUPPORTED_VIDEO', '仅支持 mp4 或 mov 视频文件');
+      throw new HttpError(
+        415,
+        'UNSUPPORTED_VIDEO',
+        '不支持该视频容器，请选择 MP4、MOV、M4V、MKV、WebM、AVI 或常见摄像机格式',
+      );
     }
     if (!Number.isInteger(sizeBytes) || sizeBytes <= 0) {
       throw new HttpError(400, 'INVALID_SIZE', '视频文件大小无效');
     }
-    if (sizeBytes > MAX_UPLOAD_BYTES) {
-      throw new HttpError(413, 'VIDEO_TOO_LARGE', '单个视频文件不能超过 500MB');
+    const maxBytes = Number(this.config.maxVideoBytes) || MAX_UPLOAD_BYTES;
+    if (sizeBytes > maxBytes) {
+      throw new HttpError(
+        413,
+        'VIDEO_TOO_LARGE',
+        `单个视频文件不能超过 ${Math.round(maxBytes / 1024 ** 2)}MB`,
+      );
     }
     if (!isValidDateTimeMinute(startedAt)) {
       throw new HttpError(400, 'INVALID_START_TIME', '请确认拍摄开始时间，精确到分钟');
@@ -386,6 +402,7 @@ export class UploadService {
 
     const row = this.db.prepare('SELECT * FROM uploads WHERE id = ?').get(uploadId);
     let finalPath = null;
+    let transcodePath = null;
     try {
       const sha256 = await sha256File(row.temp_path);
       const size = statSync(row.temp_path).size;
@@ -420,8 +437,28 @@ export class UploadService {
         nowDateTime().slice(5, 7)
       );
       mkdirSync(finalDir, { recursive: true });
-      finalPath = path.join(finalDir, `${taskId}${path.extname(row.original_name)}`);
-      copyFileSync(row.temp_path, finalPath);
+      const transcode = mediaNeedsTranscode(row.original_name, media);
+      const finalExtension = transcode ? '.mp4' : path.extname(row.original_name).toLowerCase();
+      const storedFileName = transcode
+        ? `${path.basename(row.original_name, path.extname(row.original_name))}.mp4`
+        : row.original_name;
+      finalPath = path.join(finalDir, `${taskId}${finalExtension}`);
+      if (transcode) {
+        transcodePath = path.join(finalDir, `.${taskId}.transcoding.mp4`);
+        await transcodeVideoForCompatibility({
+          filePath: row.temp_path,
+          outputPath: transcodePath,
+          config: this.config,
+        });
+        renameSync(transcodePath, finalPath);
+        transcodePath = null;
+      } else {
+        copyFileSync(row.temp_path, finalPath);
+      }
+      const finalSizeBytes = statSync(finalPath).size;
+      const taskWarnings = transcode
+        ? [`源视频为 ${media.videoCodec}${media.audioCodec ? ` / ${media.audioCodec}` : ''}，系统已自动转为 H.264 / AAC MP4`]
+        : [];
 
       const time = nowDateTime();
       this.db.exec('BEGIN IMMEDIATE');
@@ -431,18 +468,19 @@ export class UploadService {
             id, file_name, file_path, size_bytes, user_id, device_id, status,
             expected_device_id, started_at, queued_at, sha256, source_ip,
             retry_count, warnings_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, NULL, '排队中', ?, ?, ?, ?, ?, 0, '[]', ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, NULL, '排队中', ?, ?, ?, ?, ?, 0, ?, ?, ?)
         `).run(
           taskId,
-          row.original_name,
+          storedFileName,
           finalPath,
-          row.size_bytes,
+          finalSizeBytes,
           row.user_id,
           row.expected_device_id || null,
           effectiveStartTime,
           time,
           sha256,
           actor.ip || '',
+          JSON.stringify(taskWarnings),
           time,
           time
         );
@@ -457,7 +495,7 @@ export class UploadService {
           objectType: '分析任务',
           objectId: taskId,
           after: '排队中',
-          reason: `文件名 ${row.original_name}；SHA-256 ${sha256}；拍摄开始时间 ${effectiveStartTime}（${startTimeSource}）；时长 ${media.duration.toFixed(1)} 秒；编码 ${media.videoCodec}`,
+          reason: `文件名 ${row.original_name}；SHA-256 ${sha256}；拍摄开始时间 ${effectiveStartTime}（${startTimeSource}）；时长 ${media.duration.toFixed(1)} 秒；源编码 ${media.videoCodec}${media.audioCodec ? ` / ${media.audioCodec}` : ''}${transcode ? '；已完成兼容转码' : ''}`,
           result: '成功'
         });
         this.db.exec('COMMIT');
@@ -471,9 +509,10 @@ export class UploadService {
         // The committed upload remains retry-safe; orphan cleanup handles residue.
       }
     } catch (error) {
-      if (finalPath && existsSync(finalPath)) {
+      for (const target of [transcodePath, finalPath]) {
+        if (!target || !existsSync(target)) continue;
         try {
-          unlinkSync(finalPath);
+          unlinkSync(target);
         } catch {
           // Preserve the original upload error.
         }

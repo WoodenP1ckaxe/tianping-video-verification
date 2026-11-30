@@ -70,6 +70,10 @@ manual_start() {
       FFMPEG_PATH="$INSTALL_DIR/runtime/bin/ffmpeg" \
       FFPROBE_PATH="$INSTALL_DIR/runtime/bin/ffprobe" \
       PDF_FONT_PATH="$INSTALL_DIR/runtime/fonts/NotoSansCJKsc-VF.ttf" \
+      ASR_ENABLED=true \
+      ASR_BINARY_PATH="$INSTALL_DIR/app/asr/bin/linux/whisper-cli" \
+      ASR_MODEL_PATH="$INSTALL_DIR/app/asr/models/ggml-base-q5_1.bin" \
+      ASR_VAD_MODEL_PATH="$INSTALL_DIR/app/asr/models/ggml-silero-v6.2.0.bin" \
       "$INSTALL_DIR/runtime/node" "$INSTALL_DIR/app/server.js" \
       >>"$DATA_DIR/logs/server.log" 2>&1 &
   else
@@ -83,6 +87,10 @@ manual_start() {
       FFMPEG_PATH="$INSTALL_DIR/runtime/bin/ffmpeg" \
       FFPROBE_PATH="$INSTALL_DIR/runtime/bin/ffprobe" \
       PDF_FONT_PATH="$INSTALL_DIR/runtime/fonts/NotoSansCJKsc-VF.ttf" \
+      ASR_ENABLED=true \
+      ASR_BINARY_PATH="$INSTALL_DIR/app/asr/bin/linux/whisper-cli" \
+      ASR_MODEL_PATH="$INSTALL_DIR/app/asr/models/ggml-base-q5_1.bin" \
+      ASR_VAD_MODEL_PATH="$INSTALL_DIR/app/asr/models/ggml-silero-v6.2.0.bin" \
       "$INSTALL_DIR/runtime/node" "$INSTALL_DIR/app/server.js" \
       >>"$DATA_DIR/logs/server.log" 2>&1 &
   fi

@@ -51,6 +51,41 @@ function pendingError(code, message) {
   return error;
 }
 
+function normalizeSpeechResult(value) {
+  if (value && typeof value === 'object' && value.engine) return value;
+  return {
+    schemaVersion: 1,
+    engine: 'not-analyzed',
+    state: 'not-analyzed',
+    stateLabel: '适配器未提供语音结果',
+    transcript: [],
+    keywords: {
+      weighingNumbers: [],
+      fields: {
+        cleanliness: null,
+        level: null,
+        internalCal: null,
+      },
+      qualitative: [],
+      recognizedCount: {
+        weighingNumbers: 0,
+        fields: 0,
+        qualitative: 0,
+      },
+    },
+    sequence: {
+      matchedCount: 0,
+      conflictCount: 0,
+      unresolvedCount: 0,
+      requiresReview: true,
+      conflicts: [],
+      unresolved: [],
+    },
+    requiresReview: true,
+    warnings: [],
+  };
+}
+
 function readoutAuditSummary(readouts) {
   return readouts.map((item) => {
     const value = item.value === null || item.value === undefined ? '缺次' : `${item.value}${item.unit || 'g'}`;
@@ -505,7 +540,7 @@ export class AnalysisQueue {
         result.visualChecks?.level || null,
         result.visualChecks?.internalCal || null,
         jsonString(readouts),
-        '{}',
+        jsonString(normalizeSpeechResult(result.speech)),
         jsonString(result.personCard || { account: task.user, conf: 1 }),
         jsonString(result.deviceCard || { code: device.id, conf: 1 }),
         result.rangeSwitch === false ? 0 : 1,

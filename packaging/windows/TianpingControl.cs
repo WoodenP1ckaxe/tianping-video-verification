@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
@@ -22,6 +23,9 @@ namespace TianpingControl
         internal static readonly string FfmpegExe = Path.Combine(RuntimeRoot, "ffmpeg.exe");
         internal static readonly string FfprobeExe = Path.Combine(RuntimeRoot, "ffprobe.exe");
         internal static readonly string FontFile = Path.Combine(RuntimeRoot, "fonts", "NotoSansCJKsc-VF.ttf");
+        internal static readonly string AsrCliExe = Path.Combine(AppRoot, "asr", "bin", "win32", "whisper-cli.exe");
+        internal static readonly string AsrModelFile = Path.Combine(AppRoot, "asr", "models", "ggml-base-q5_1.bin");
+        internal static readonly string AsrVadModelFile = Path.Combine(AppRoot, "asr", "models", "ggml-silero-v6.2.0.bin");
         internal static readonly string ServerFile = Path.Combine(AppRoot, "server.js");
         internal static readonly string DocumentationFile = Path.Combine(InstallRoot, "docs", "使用说明.html");
         internal static readonly string DataRoot = ResolveDataRoot();
@@ -66,6 +70,17 @@ namespace TianpingControl
                     values[line.Substring(0, split).Trim()] = line.Substring(split + 1).Trim();
                 }
             }
+            if (!values.ContainsKey("NETWORK_MODE"))
+            {
+                string host;
+                values["NETWORK_MODE"] = "lan";
+                if (!values.TryGetValue("HOST", out host)
+                    || String.Equals(host, "127.0.0.1", StringComparison.Ordinal))
+                {
+                    values["HOST"] = "0.0.0.0";
+                }
+                Save();
+            }
         }
 
         internal int Port
@@ -90,14 +105,28 @@ namespace TianpingControl
                 string value;
                 return values.TryGetValue("HOST", out value) && value.Length > 0
                     ? value
-                    : "127.0.0.1";
+                    : NetworkMode == "local" ? "127.0.0.1" : "0.0.0.0";
             }
+        }
+
+        internal string NetworkMode
+        {
+            get
+            {
+                string value;
+                return values.TryGetValue("NETWORK_MODE", out value)
+                    && String.Equals(value, "local", StringComparison.OrdinalIgnoreCase)
+                    ? "local" : "lan";
+            }
+            set { values["NETWORK_MODE"] = value == "local" ? "local" : "lan"; }
         }
 
         internal void Save()
         {
             Directory.CreateDirectory(AppPaths.DataRoot);
-            if (!values.ContainsKey("HOST")) values["HOST"] = "127.0.0.1";
+            if (!values.ContainsKey("NETWORK_MODE")) values["NETWORK_MODE"] = "lan";
+            if (!values.ContainsKey("HOST"))
+                values["HOST"] = NetworkMode == "local" ? "127.0.0.1" : "0.0.0.0";
             StringBuilder text = new StringBuilder();
             foreach (KeyValuePair<string, string> item in values)
                 text.Append(item.Key).Append('=').AppendLine(item.Value);
@@ -227,6 +256,7 @@ namespace TianpingControl
 
         internal static int FindRunningPort(Settings settings)
         {
+            if (GetRecordedProcess() == null) return 0;
             int saved = settings.Port;
             if (IsOurService(saved)) return saved;
             if (saved != 8080 && IsOurService(8080)) return 8080;
@@ -290,15 +320,57 @@ namespace TianpingControl
             text.AppendLine("安装目录：" + AppPaths.InstallRoot);
             text.AppendLine("数据目录：" + AppPaths.DataRoot);
             text.AppendLine("配置端口：" + settings.Port);
+            text.AppendLine("网络模式：" + (settings.Host == "0.0.0.0" ? "局域网" : "仅本机"));
+            text.AppendLine("监听地址：" + settings.Host);
+            text.AppendLine("访问地址：" + AccessAddresses(settings, settings.Port));
             text.AppendLine("Node：" + FileStatus(AppPaths.NodeExe));
             text.AppendLine("FFmpeg：" + FileStatus(AppPaths.FfmpegExe));
             text.AppendLine("FFprobe：" + FileStatus(AppPaths.FfprobeExe));
             text.AppendLine("中文字体：" + FileStatus(AppPaths.FontFile));
+            text.AppendLine("ASR 运行库：" + FileStatus(AppPaths.AsrCliExe));
+            text.AppendLine("ASR 模型：" + FileStatus(AppPaths.AsrModelFile));
+            text.AppendLine("ASR VAD：" + FileStatus(AppPaths.AsrVadModelFile));
             int port = FindRunningPort(settings);
             text.AppendLine("服务状态：" + (port > 0 ? "运行于端口 " + port : "未运行"));
             if (port > 0) text.AppendLine("健康检查：" + (ReadHealth(port) ?? "无响应"));
             text.AppendLine("控制日志：" + AppPaths.ControlLog);
             return text.ToString();
+        }
+
+        internal static string AccessAddresses(Settings settings, int port)
+        {
+            string local = "本机：http://127.0.0.1:" + port + "/";
+            if (settings.Host != "0.0.0.0")
+                return local;
+            string lan = PreferredLanAddress();
+            return lan == null
+                ? "监听所有网卡，但未检测到可用局域网 IPv4 地址。" + Environment.NewLine + local
+                : "局域网：http://" + lan + ":" + port + "/" + Environment.NewLine + local;
+        }
+
+        private static string PreferredLanAddress()
+        {
+            string fallback = null;
+            foreach (NetworkInterface network in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (network.OperationalStatus != OperationalStatus.Up
+                    || network.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+                    continue;
+                foreach (UnicastIPAddressInformation address in network.GetIPProperties().UnicastAddresses)
+                {
+                    if (address.Address.AddressFamily != AddressFamily.InterNetwork
+                        || IPAddress.IsLoopback(address.Address))
+                        continue;
+                    string text = address.Address.ToString();
+                    if (text.StartsWith("169.254.", StringComparison.Ordinal))
+                        continue;
+                    bool preferred = network.NetworkInterfaceType == NetworkInterfaceType.Ethernet
+                        || network.NetworkInterfaceType == NetworkInterfaceType.Wireless80211;
+                    if (preferred) return text;
+                    if (fallback == null) fallback = text;
+                }
+            }
+            return fallback;
         }
 
         internal static string GetVersion()
@@ -348,11 +420,20 @@ namespace TianpingControl
 
         private static int SelectPort(int preferred, string host)
         {
-            if (CanBind(preferred, host)) return preferred;
-            if (preferred != 8080 && CanBind(8080, host)) return 8080;
+            if (CanUsePort(preferred, host)) return preferred;
+            if (preferred != 8080 && CanUsePort(8080, host)) return 8080;
             for (int port = 18080; port <= 18120; port++)
-                if (CanBind(port, host)) return port;
+                if (CanUsePort(port, host)) return port;
             throw new InvalidOperationException("未找到可用的本机端口，请关闭占用端口的程序后重试。");
+        }
+
+        private static bool CanUsePort(int port, string host)
+        {
+            foreach (IPEndPoint endpoint in IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners())
+            {
+                if (endpoint.Port == port) return false;
+            }
+            return CanBind(port, host);
         }
 
         private static bool CanBind(int port, string host)
@@ -394,6 +475,10 @@ namespace TianpingControl
             info.EnvironmentVariables["FFMPEG_PATH"] = AppPaths.FfmpegExe;
             info.EnvironmentVariables["FFPROBE_PATH"] = AppPaths.FfprobeExe;
             info.EnvironmentVariables["PDF_FONT_PATH"] = AppPaths.FontFile;
+            info.EnvironmentVariables["ASR_ENABLED"] = "true";
+            info.EnvironmentVariables["ASR_BINARY_PATH"] = AppPaths.AsrCliExe;
+            info.EnvironmentVariables["ASR_MODEL_PATH"] = AppPaths.AsrModelFile;
+            info.EnvironmentVariables["ASR_VAD_MODEL_PATH"] = AppPaths.AsrVadModelFile;
             Process process = Process.Start(info);
             if (process == null) throw new InvalidOperationException("无法启动本地服务进程。");
             File.WriteAllText(AppPaths.PidFile, process.Id.ToString(), new UTF8Encoding(false));
@@ -409,10 +494,21 @@ namespace TianpingControl
                 int pid;
                 if (!Int32.TryParse(text, out pid)) return null;
                 Process process = Process.GetProcessById(pid);
-                return process.HasExited ? null : process;
+                if (process.HasExited) return null;
+                string executable = Path.GetFullPath(process.MainModule.FileName);
+                if (!String.Equals(
+                    executable,
+                    Path.GetFullPath(AppPaths.NodeExe),
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    DeletePidFile();
+                    return null;
+                }
+                return process;
             }
             catch
             {
+                DeletePidFile();
                 return null;
             }
         }
@@ -499,7 +595,7 @@ namespace TianpingControl
             header.Controls.Add(title);
 
             Label subtitle = new Label();
-            subtitle.Text = "全离线本机运行  ·  视频分析  ·  数据复核";
+            subtitle.Text = "全离线局域网运行  ·  视频分析  ·  数据复核";
             subtitle.ForeColor = Color.FromArgb(196, 220, 244);
             subtitle.AutoSize = true;
             subtitle.Location = new Point(33, 72);
@@ -542,7 +638,7 @@ namespace TianpingControl
             credentialBox.ScrollBars = ScrollBars.Vertical;
             credentialBox.BackColor = Color.White;
             credentialBox.BorderStyle = BorderStyle.FixedSingle;
-            credentialBox.Location = new Point(34, 250);
+            credentialBox.Location = new Point(34, 264);
             credentialBox.Size = new Size(691, 104);
             Controls.Add(credentialBox);
 
@@ -575,7 +671,7 @@ namespace TianpingControl
             Controls.Add(diagnosticButton);
 
             Label hint = new Label();
-            hint.Text = "关闭此窗口不会停止系统；数据目录中的内容不会被卸载程序删除。";
+            hint.Text = "关闭此窗口不会停止系统；局域网访问需在 Windows 防火墙放行监听端口。";
             hint.ForeColor = Color.FromArgb(112, 124, 138);
             hint.AutoSize = true;
             hint.Location = new Point(34, 492);
@@ -608,7 +704,7 @@ namespace TianpingControl
             if (busy) return;
             busy = true;
             SetButtons(false);
-            statusLabel.Text = "正在启动本地服务...";
+            statusLabel.Text = "正在准备局域网服务...";
             statusLabel.ForeColor = Color.FromArgb(25, 96, 169);
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -636,7 +732,7 @@ namespace TianpingControl
             statusLabel.ForeColor = healthy
                 ? Color.FromArgb(39, 130, 76)
                 : Color.FromArgb(190, 105, 20);
-            addressLabel.Text = "本机地址：http://127.0.0.1:" + result.Port + "/";
+            addressLabel.Text = ServerManager.AccessAddresses(settings, result.Port);
             UpdateCredentials();
             OpenSystem();
         }
@@ -720,7 +816,7 @@ namespace TianpingControl
                 statusLabel.ForeColor = healthy
                     ? Color.FromArgb(39, 130, 76)
                     : Color.FromArgb(190, 105, 20);
-                addressLabel.Text = "本机地址：http://127.0.0.1:" + port + "/";
+                addressLabel.Text = ServerManager.AccessAddresses(settings, port);
                 openButton.Text = "打开系统";
             }
             else if (currentPort == 0)
@@ -735,6 +831,16 @@ namespace TianpingControl
 
         private void UpdateCredentials()
         {
+            string password = ServerManager.ReadInitialPassword();
+            if (password != null)
+            {
+                credentialBox.Text =
+                    "首次登录账号（三类用户共用此初始口令）：" + Environment.NewLine +
+                    "管理员：U000    检验人员：U001 / U002    复核人员：U003" + Environment.NewLine +
+                    "初始口令：" + password + Environment.NewLine +
+                    "首次登录后必须立即修改为私人口令。";
+                return;
+            }
             if (File.Exists(Path.Combine(AppPaths.DataRoot, "tianping.db")))
             {
                 credentialBox.Text =
@@ -743,17 +849,7 @@ namespace TianpingControl
                     "如忘记管理员口令，请联系系统实施人员。";
                 return;
             }
-            string password = ServerManager.ReadInitialPassword();
-            if (password == null)
-            {
-                credentialBox.Text = "首次启动后将生成一次性口令，请稍候...";
-                return;
-            }
-            credentialBox.Text =
-                "首次登录账号（三类用户共用此初始口令）：" + Environment.NewLine +
-                "管理员：U000    检验人员：U001 / U002    复核人员：U003" + Environment.NewLine +
-                "初始口令：" + password + Environment.NewLine +
-                "首次登录后必须立即修改为私人口令。";
+            credentialBox.Text = "首次启动后将生成一次性口令，请稍候...";
         }
 
         private void SetButtons(bool enabled)

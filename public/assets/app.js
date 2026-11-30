@@ -900,8 +900,8 @@ function pageUpload() {
   return `${pageHeader('上传校验视频', '上传原始视频并确认拍摄开始时间；服务端按分片接收并计算 SHA-256。')}
     <div class="grid grid-3">
       <section class="card span-2">
-        <div class="card-head"><div><h2>选择视频</h2><p>支持手机或 PC 拍摄的 MP4 / MOV 文件</p></div>${file && !up.busy ? `<button class="btn btn-secondary btn-sm" data-action="upload-clear">重新选择</button>` : ''}</div>
-        <input id="video-file" type="file" accept=".mp4,.mov,video/mp4,video/quicktime" class="sr-only" ${up.busy ? 'disabled' : ''}>
+        <div class="card-head"><div><h2>选择视频</h2><p>支持常见手机、相机和电脑视频格式，兼容编码会在服务端自动转为 MP4</p></div>${file && !up.busy ? `<button class="btn btn-secondary btn-sm" data-action="upload-clear">重新选择</button>` : ''}</div>
+        <input id="video-file" type="file" accept="${(rules.formats || []).map((format) => `.${format}`).join(',')},video/*" class="sr-only" ${up.busy ? 'disabled' : ''}>
         ${file ? `
           <div class="file-chip">
             <span class="file-icon">${icon('camera')}</span>
@@ -911,7 +911,7 @@ function pageUpload() {
           <div class="dropzone" id="upload-dropzone" tabindex="0" role="button" aria-label="选择校验视频">
             <span class="drop-icon">${icon('upload', 24)}</span>
             <strong>点击选择，或将视频拖放到这里</strong>
-            <span>单文件 ≤ ${rules.maxSizeMB} MB · 建议时长 ≤ ${rules.maxMinutes} 分钟 · H.264 / AAC</span>
+            <span>单文件 ≤ ${rules.maxSizeMB} MB · 建议时长 ≤ ${rules.maxMinutes} 分钟 · 非 MP4/H.264 将自动转码</span>
           </div>`}
         <div class="form-grid mt16">
           <div class="field">
@@ -955,8 +955,8 @@ function pageUpload() {
           <div class="account-note" style="display:grid;gap:9px">
             <div><b>01 · 固定机位</b><br>整个校验过程保持手机位置不变，画面同时覆盖显示屏和称重仓。</div>
             <div><b>02 · 清晰卡面</b><br>开头依次展示人员卡、设备卡，每张停留不少于 2 秒。</div>
-            <div><b>03 · 稳定读数</b><br>读数稳定后停留不少于 3 秒再取下砝码。</div>
-            <div><b>04 · 稳定读数</b><br>每次示值稳定停留至少 3 秒，依次完成九次称量。</div>
+            <div><b>03 · 稳定读数</b><br>读数稳定后停留不少于 2 秒再取下砝码。</div>
+            <div><b>04 · 稳定读数</b><br>每次示值稳定停留至少 2 秒，依次完成九次称量。</div>
           </div>
         </section>
         <section class="card">
@@ -1368,10 +1368,30 @@ function fieldSelect(record, field, options, label) {
   </select>`;
 }
 
+function speechFieldHint(record, field, editable, threshold) {
+  const candidate = record.speech?.fields?.[field];
+  if (!candidate) return '';
+  const action = editable
+    ? `<button class="btn btn-ghost btn-sm" data-action="apply-speech-field"
+        data-id="${attr(record.id)}" data-field="${attr(field)}">采用候选值</button>`
+    : '';
+  return `<div class="field-hint">
+    语音候选：<b>${esc(candidate.value)}</b>
+    ${confidenceMark(candidate.confidence, threshold)}
+    ${candidate.requiresReview ? tag('待核对', 'amber') : ''}
+    ${candidate.conflict ? '<span class="warn-text">多个语音答案冲突</span>' : ''}
+    ${action}
+  </div>`;
+}
+
 function pageRecordDetail(record) {
   const evaluation = recordEvaluation(record) || { items: [], reasons: [], pass: false, tol: 0.05 };
   const device = deviceById(record.device) || record.deviceSnapshot || {};
   const threshold = Number(state.data.settings?.confidenceThreshold || 0.9);
+  const speech = record.speech || {};
+  const speechNumbers = Array.isArray(speech.keywords?.weighingNumbers)
+    ? speech.keywords.weighingNumbers
+    : [];
   const owner = state.data.user.id === record.inspector;
   const editable = owner && record.status === '待提交';
   const remarkEditable = owner && ['待提交', '已提交'].includes(record.status) && !isRole('verifier');
@@ -1477,16 +1497,29 @@ function pageRecordDetail(record) {
             ${recognitionSegments.map((segment) => {
               const extra = Number(segment.idx) > 3;
               const action = segment.screenshot ? 'recognition-frame' : 'jump-video';
+              const speechMatches = speechNumbers.filter(
+                (item) => Number(item.stableSequence) === Number(segment.sequence)
+              );
+              const speechState = speechMatches.find((item) => item.state === 'conflict')
+                ? 'conflict'
+                : speechMatches.length
+                  ? 'matched'
+                  : '';
               return `<button type="button" class="sequence-step ${extra ? 'extra' : ''} ${segment.stable === false ? 'unstable' : ''}"
                 data-action="${action}" data-id="${attr(record.id)}" data-sequence="${attr(segment.sequence)}" data-off="${attr(segment.off)}">
                 <b>L${Number(segment.point) + 1} · #${Number(segment.idx)}</b>
                 <span>${formatVideoOffset(segment.segmentStart)}–${formatVideoOffset(segment.segmentEnd)}</span>
                 <em>${extra ? '超出 3 次' : Number(segment.mergedWindowCount || 1) > 1 ? `已合并 ${Number(segment.mergedWindowCount)} 平台` : segment.stable === false ? '未稳定' : '稳定段'}</em>
+                ${speechState ? `<span class="${speechState === 'conflict' ? 'danger-text' : 'muted'} small">
+                  语音${speechState === 'conflict'
+                    ? `第 ${speechMatches[0].sequence} 次 · 待核对`
+                    : speechMatches[0].matchScope === 'point' ? '组内序号一致' : '编号一致'}
+                </span>` : ''}
               </button>`;
             }).join('')}
           </div>
         </div>` : ''}
-        <div class="alert mt12">不稳定判定：连续不少于 3 秒且示值变化不超过 1 个显示分度值 d；取平台段最后有效读数。</div>
+        <div class="alert mt12">不稳定判定：连续不少于 2 秒且示值变化不超过 1 个显示分度值 d；取平台段最后有效读数。</div>
       </section>
       <aside class="stack">
         <section class="card">
@@ -1502,12 +1535,34 @@ function pageRecordDetail(record) {
             ['cleanliness', '清洁', ['是', '否', 'NA']],
             ['level', '水平调节', ['是', '否', 'NA']],
             ['internalCal', '内部校正是否通过', ['是', '否', 'NA']]
-          ].map(([field, label, options]) => `<div class="field-row mt8"><label>${esc(label)}</label>${fieldSelect(record, field, options, label)}</div>`).join('')}
+          ].map(([field, label, options]) => `<div class="field-row mt8"><label>${esc(label)}</label>${fieldSelect(record, field, options, label)}</div>
+            ${speechFieldHint(record, field, editable, threshold)}`).join('')}
           <div class="field mt12"><label>砝码盒编号 *</label>
             <input class="record-field" list="weight-box-list" data-record="${attr(record.id)}" data-field="box"
               value="${attr(record.box || '')}" ${editable ? '' : 'disabled'} placeholder="字母或数字，不超过 10 位">
             <datalist id="weight-box-list">${state.data.weightBoxes.filter((box) => box.status === '启用').map((box) => `<option value="${attr(box.id)}">${esc(box.remark || '')}</option>`).join('')}</datalist>
           </div>
+        </section>
+        <section class="card">
+          <div class="card-head"><div><h2>语音关键词（辅助）</h2><p>仅生成候选；编号冲突时稳定段为主</p></div>
+            ${tag(speech.stateLabel || speech.state || '未处理', speech.state === 'completed' ? 'green' : 'amber')}</div>
+          <div class="kv-list">
+            <div class="kv"><span>本地引擎</span><strong>${esc(speech.engine || 'whisper.cpp')} · ${esc(speech.model || '未部署模型')} · ${esc(speech.vad?.engine || 'Silero VAD')}</strong></div>
+            <div class="kv"><span>语音检测</span><strong>Silero VAD · 单进程 · ${Number(speech.transcript?.length || 0)} 条文本</strong></div>
+            <div class="kv"><span>编号核对</span><strong>一致 ${Number(speech.sequence?.matchedCount || 0)} · 冲突 ${Number(speech.sequence?.conflictCount || 0)} · 未定位 ${Number(speech.sequence?.unresolvedCount || 0)}</strong></div>
+            <div class="kv"><span>音频留存</span><strong>不单独保存，临时音频已删除</strong></div>
+          </div>
+          ${speechNumbers.length ? `<div class="row row-wrap mt8">${speechNumbers.map((item) => tag(
+            `第${Number(item.sequence)}次${item.state === 'conflict' ? ` / 稳定段#${Number(item.stableSequence)}` : item.state === 'unresolved' ? ' / 未定位' : ' / 一致'}`,
+            item.state === 'matched' ? 'green' : 'amber'
+          )).join('')}</div>` : ''}
+          ${speech.transcript?.length ? `<details class="mt8"><summary>查看识别文本（${speech.transcript.length} 段）</summary>
+            <div class="trace-list mt8">${speech.transcript.map((item) => `<div class="trace-item">
+              <strong>${esc(formatVideoOffset(Number(item.startMs || 0) / 1000))} · ${esc(item.text)}</strong>
+              <p>置信度 ${Number.isFinite(Number(item.confidence)) ? `${Math.round(Number(item.confidence) * 100)}%` : '未提供'} · 仅作口述候选</p>
+            </div>`).join('')}</div>
+          </details>` : ''}
+          ${(speech.warnings || []).map((warning) => `<div class="alert warn mt8">${esc(warning)}</div>`).join('')}
         </section>
         <section class="card">
           <div class="card-head"><h2>备注</h2><span class="muted small">默认“无”</span></div>
@@ -2195,8 +2250,8 @@ function pageHelp() {
     <div class="sop-steps">
       ${[
         ['02', '确认身份', '登录系统后进入“二维码”，人员下载自己的身份卡并在镜头前出示；检验人员查询并打印对应天平设备卡。'],
-        ['03', '拍摄校验视频', '画面需同时覆盖天平显示屏、称重仓和身份卡。设备卡长期可见不影响人员卡识别。每次读数稳定停留至少 3 秒。'],
-        ['04', '上传并等待分析', '选择 MP4 / MOV 视频，确认拍摄时间后上传。任务按顺序自动分析；失败或待人工处理时查看原因。'],
+        ['03', '拍摄校验视频', '画面需同时覆盖天平显示屏、称重仓和身份卡。设备卡长期可见不影响人员卡识别。每次读数稳定停留至少 2 秒。'],
+        ['04', '上传并等待分析', '选择常见格式视频，确认拍摄时间后上传；非兼容编码会自动转为 MP4。任务按顺序自动分析，失败或待人工处理时查看原因。'],
         ['05', '核对九次称重', '打开待提交记录，逐项核对真实识别帧、示值、低置信提示和缺次状态。修正错误必须填写理由。'],
         ['06', '确认观察项并提交', '人工确认清洁、水平调节、内部校正是否通过和砝码盒编号。点击提交即完成电子确认。'],
         ['07', '复核与归档', '复核确认人员检查证据后确认或退回。确认后的记录锁定；正式 PDF 可用于打印留档。']
@@ -2228,7 +2283,7 @@ function pageHelp() {
         <div class="faq-list">
           <details><summary>人员卡和设备卡能否同屏？</summary><p>可以。分析器会在一帧内检测多个二维码，也会跨多个抽样帧合并身份；只要最终各识别到唯一且一致的有效卡片即可。</p></details>
           <details><summary>读数波动很小，图上看不出来怎么办？</summary><p>历史页使用“示值误差（mg）”作为纵轴，并按当前天平的实测波动自动缩放，不把曲线压在 0～Max 的大范围中。</p></details>
-          <details><summary>为什么自动记录还要人工确认清洁和水平？</summary><p>当前系统以视觉读数识别为主，已移除语音识别依赖。清洁、水平调节和内部校正结果由操作人员现场观察后确认。</p></details>
+          <details><summary>为什么自动记录还要人工确认清洁和水平？</summary><p>本地 ASR 可生成口述候选，但语音可能受环境噪声、口音或编号冲突影响。清洁、水平调节和内部校正结果必须由操作人员结合现场观察确认；稳定读数段始终是称重次数的主依据。</p></details>
           <details><summary>口令输错很多次会锁定吗？</summary><p>不会锁定，可以无限次重试。错误达到 5 次后，每次登录均需输入图中验证码。</p></details>
         </div>
       </section>
@@ -2421,6 +2476,13 @@ function pageSystem() {
           ${tag(service.status)}
         </div>`).join('') || '<div class="empty">暂无服务状态</div>'}
         <div class="alert warn mt16">当前识别适配器：${esc(system.analyzer?.mode || system.env?.analyzerMode || 'local-display-ocr')}。默认自动搜索显示屏区域，DISPLAY_REGION 可覆盖；无法识别稳定示值时须人工补录。</div>
+        <div class="alert ${system.analyzer?.speech?.available ? '' : 'warn'} mt8">
+          本地 ASR：${esc(system.analyzer?.speech?.state === 'ready' ? '可用' : '未就绪')} ·
+          ${esc(system.analyzer?.speech?.engine || 'whisper.cpp')} ·
+          ${esc(system.analyzer?.speech?.modelName || '未部署模型')} ·
+          ${esc(system.analyzer?.speech?.vadModelName || '未部署 VAD')}。
+          语音只生成候选；编号冲突时以稳定读数段为主。
+        </div>
       </section>
       <aside class="stack">
         <section class="card">
@@ -3474,11 +3536,14 @@ function showManualTaskModal(task) {
 function validateVideoFile(file) {
   if (!file) throw new ClientError('请先选择视频文件');
   const extension = String(file.name).split('.').pop().toLowerCase();
-  if (!['mp4', 'mov'].includes(extension)) {
-    throw new ClientError('仅支持 MP4 或 MOV 视频文件');
+  const allowed = state.data?.fileRules?.formats
+    || ['mp4', 'mov', 'm4v', 'mkv', 'webm', 'avi', 'mpeg', 'mpg', '3gp', '3g2', 'ts', 'mts', 'm2ts'];
+  if (!allowed.includes(extension)) {
+    throw new ClientError('不支持该视频格式，请选择 MP4、MOV、M4V、MKV、WebM、AVI 或常见摄像机格式');
   }
-  if (file.size > 500 * 1024 * 1024) {
-    throw new ClientError('单个视频文件不能超过 500MB');
+  const maxBytes = Number(state.data?.fileRules?.maxSizeMB || 1024) * 1024 * 1024;
+  if (file.size > maxBytes) {
+    throw new ClientError(`单个视频文件不能超过 ${Math.round(maxBytes / 1024 / 1024)}MB`);
   }
   if (file.size <= 0) throw new ClientError('视频文件为空');
   return file;
@@ -3830,6 +3895,25 @@ async function updateRecordField(recordId, field, value) {
   await refreshAndRender();
 }
 
+async function applySpeechField(recordId, field) {
+  const record = recordDetailById(recordId);
+  if (!record) throw new ClientError('记录不存在');
+  const candidate = record.speech?.fields?.[field];
+  if (!candidate || !['是', '否', 'NA'].includes(candidate.value)) {
+    throw new ClientError('该字段没有可采用的语音候选');
+  }
+  await api(`/api/records/${encodeURIComponent(recordId)}`, {
+    method: 'PATCH',
+    body: {
+      field,
+      value: candidate.value,
+      reason: '采用本地 ASR 语音候选值并经人工确认'
+    }
+  });
+  toast('已采用语音候选并写入修改留痕', 'success');
+  await refreshAndRender();
+}
+
 async function handleAction(action, element) {
   const id = element.dataset.id || '';
   switch (action) {
@@ -3949,6 +4033,9 @@ async function handleAction(action, element) {
       return;
     case 'check-readout':
       await markFieldChecked(id, `RO:${element.dataset.key}`);
+      return;
+    case 'apply-speech-field':
+      await withBusy(element, () => applySpeechField(id, element.dataset.field || ''));
       return;
     case 'frame-evidence': {
       const record = recordDetailById(id);

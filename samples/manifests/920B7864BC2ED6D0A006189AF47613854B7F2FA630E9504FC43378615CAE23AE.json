@@ -27,7 +27,7 @@
     "sequenceKeywords": ["第一次", "第二次", "第三次", "第四次", "第五次", "第六次", "第七次", "第八次", "第九次"]
   },
   "readouts": [
-    {"point": 0, "idx": 1, "value": 200.0009, "unit": "g", "off": 42, "conf": 0.98, "stable": true, "range": 1, "recognizedText": "200.0009 g"},
+    {"point": 0, "idx": 1, "value": 200.0009, "unit": "g", "off": 44, "conf": 0.98, "stable": true, "range": 1, "recognizedText": "200.0009 g"},
     {"point": 0, "idx": 2, "value": 200.0008, "unit": "g", "off": 74, "conf": 0.98, "stable": true, "range": 1, "recognizedText": "200.0008 g"},
     {"point": 0, "idx": 3, "value": 200.0009, "unit": "g", "off": 102, "conf": 0.979, "stable": true, "range": 1, "recognizedText": "200.0009 g"},
     {"point": 1, "idx": 1, "value": 50.0003, "unit": "g", "off": 132, "conf": 1, "stable": true, "range": 1, "recognizedText": "50.0003 g"},

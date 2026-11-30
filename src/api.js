@@ -106,7 +106,9 @@ function sendError(res, error) {
     : Number.isInteger(error?.status)
       ? error.status
       : 500;
-  const code = error?.code || 'INTERNAL_ERROR';
+  const code = error instanceof HttpError || error?.name === 'AnalyzerError'
+    ? (error?.code || 'INTERNAL_ERROR')
+    : 'INTERNAL_ERROR';
   const message = status >= 500 && !(error instanceof HttpError)
     ? '服务器处理请求时发生错误'
     : String(error?.message || '请求失败');
@@ -390,6 +392,13 @@ function modifyJsonArray(db, table, column, id, updater) {
 function contentTypeFor(file) {
   if (file.endsWith('.mp4')) return 'video/mp4';
   if (file.endsWith('.mov')) return 'video/quicktime';
+  if (file.endsWith('.m4v')) return 'video/x-m4v';
+  if (file.endsWith('.mkv')) return 'video/x-matroska';
+  if (file.endsWith('.webm')) return 'video/webm';
+  if (file.endsWith('.avi')) return 'video/x-msvideo';
+  if (file.endsWith('.mpeg') || file.endsWith('.mpg')) return 'video/mpeg';
+  if (/\.(?:3gp|3g2)$/.test(file)) return 'video/3gpp';
+  if (/\.(?:ts|mts|m2ts)$/.test(file)) return 'video/mp2t';
   if (file.endsWith('.pdf')) return 'application/pdf';
   if (file.endsWith('.csv')) return 'text/csv; charset=utf-8';
   if (file.endsWith('.jpg') || file.endsWith('.jpeg')) return 'image/jpeg';
@@ -609,6 +618,22 @@ function nextTemplateVersion(db) {
   return `v${number + 1}`;
 }
 
+function getRecordsForExport(db, filters = {}) {
+  const total = getRecordCount(db, filters);
+  const records = [];
+  const pageSize = 5000;
+  for (let offset = 0; offset < total; offset += pageSize) {
+    const page = getRecords(db, {
+      ...filters,
+      limit: pageSize,
+      offset
+    });
+    records.push(...page);
+    if (!page.length) break;
+  }
+  return records;
+}
+
 export class ApiRouter {
   constructor({ db, config, uploads, storage, queue, logger = console }) {
     this.db = db;
@@ -647,9 +672,17 @@ export class ApiRouter {
         const analyzer = getAnalyzerStatus(this.config);
         const pdfFont = getPdfExportStatus();
         const pdfPreview = getPdfPreviewStatus(this.config);
+        const queueStats = getQueueStats(this.db);
         const queue = {
           running: this.queue.running === true,
-          stats: getQueueStats(this.db)
+          stats: {
+            queued: queueStats.queued,
+            running: queueStats.running,
+            completed: queueStats.completed,
+            failed: queueStats.failed,
+            averageDurationMs: queueStats.averageDurationMs,
+            averageSegmentDurationMs: queueStats.averageSegmentDurationMs
+          }
         };
         const healthy = database === 'ok'
           && analyzer.available
@@ -1798,10 +1831,11 @@ export class ApiRouter {
           }
         },
       fileRules: {
-        formats: ['mp4', 'mov'],
-        maxSizeMB: 500,
+        formats: ['mp4', 'mov', 'm4v', 'mkv', 'webm', 'avi', 'mpeg', 'mpg', '3gp', '3g2', 'ts', 'mts', 'm2ts'],
+        maxSizeMB: Math.round(Number(this.config.maxVideoBytes || 1024 ** 3) / 1024 ** 2),
         maxMinutes: 30,
-        chunkSizeMB: 8
+        chunkSizeMB: 8,
+        autoTranscode: true
       },
       serverTime: nowDateTime(),
       timezone: 'Asia/Shanghai'
@@ -1850,6 +1884,13 @@ export class ApiRouter {
           name: '分析服务',
           status: this.queue.running && analyzer.available ? '运行中' : '异常',
           detail: `单机串行队列；媒体工具 ${analyzer.available ? '可用' : '缺失'}；适配器 ${analyzerMode}`
+        },
+        {
+          name: '本地 ASR',
+          status: analyzer.speech?.available ? '运行中' : '未就绪',
+          detail: analyzer.speech?.available
+            ? `${analyzer.speech.engine} / ${analyzer.speech.modelName || '模型'}；${analyzer.speech.threads} 线程；仅辅助候选`
+            : '本地 ASR 未就绪；口述项转人工确认，不影响核心分析'
         },
         {
           name: '数据库',
@@ -2747,9 +2788,9 @@ export class ApiRouter {
 
   updateSettings(actor, body) {
     const before = this.systemState(actor, false);
-    if (body.videoQuotaGb !== undefined) {
-      this.storage.setQuotaGb(actor, body.videoQuotaGb);
-    }
+    const videoQuotaGb = body.videoQuotaGb === undefined
+      ? null
+      : this.storage.validateQuotaGb(body.videoQuotaGb);
     const numericSettings = {
       capacityWarnPercent: [1, 100],
       confidenceThreshold: [0.01, 1],
@@ -2757,26 +2798,35 @@ export class ApiRouter {
       recordRetentionYears: [5, 100],
       sessionIdleMinutes: [1, 1440]
     };
+    const updates = {};
     for (const [key, range] of Object.entries(numericSettings)) {
       if (body[key] === undefined) continue;
       const value = Number(body[key]);
       if (!Number.isFinite(value) || value < range[0] || value > range[1]) {
         throw new HttpError(400, 'INVALID_SETTING', `${key} 超出允许范围`);
       }
-      setSetting(this.db, key, value, actor.user.id);
+      updates[key] = value;
     }
+    withTransaction(this.db, () => {
+      if (videoQuotaGb !== null) {
+        this.storage.setQuotaGb(actor, videoQuotaGb);
+      }
+      for (const [key, value] of Object.entries(updates)) {
+        setSetting(this.db, key, value, actor.user.id);
+      }
+      audit(this.db, actor, {
+        type: '系统配置变更',
+        objectType: '系统',
+        objectId: 'settings',
+        before: jsonString(before.queue),
+        after: jsonString(body),
+        reason: '管理员更新系统运行参数',
+        result: '成功'
+      });
+    });
     if (body.logRetentionDays !== undefined && this.logger?.cleanup) {
       this.logger.cleanup(Number(body.logRetentionDays));
     }
-    audit(this.db, actor, {
-      type: '系统配置变更',
-      objectType: '系统',
-      objectId: 'settings',
-      before: jsonString(before.queue),
-      after: jsonString(body),
-      reason: '管理员更新系统运行参数',
-      result: '成功'
-    });
     return this.systemState(actor, true);
   }
 
@@ -3003,7 +3053,7 @@ export class ApiRouter {
       let rows;
       if (type === 'readouts') {
         headers = ['记录编号', '校验日期', '天平编号', '天平唯一号', '砝码盒编号', '检验人员', '复核确认人', '复核时间', '读数编号', '标称值(g)', '示值(g)', '时间', '是否在限内', '判定结论'];
-        const candidates = getRecords(this.db, csvFilters);
+        const candidates = getRecordsForExport(this.db, csvFilters);
         const records = [];
         for (const record of candidates) {
           const evaluation = await evaluate(record, getDevice(this.db, record.device));
@@ -3035,7 +3085,7 @@ export class ApiRouter {
         ]);
       } else {
         headers = ['记录编号', '校验日期', '天平编号', '天平唯一号', '砝码盒编号', '检验人员', '判定结论', '复核状态', '提交时间', '复核确认人', '复核时间', '备注'];
-        const records = getRecords(this.db, csvFilters);
+        const records = getRecordsForExport(this.db, csvFilters);
         rows = [];
         for (const record of records) {
           const device = getDevice(this.db, record.device);

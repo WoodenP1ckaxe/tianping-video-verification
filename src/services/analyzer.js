@@ -2,10 +2,22 @@ import { createHash } from 'node:crypto';
 import { accessSync, constants, createReadStream, existsSync, mkdirSync, statSync } from 'node:fs';
 import { delimiter, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
-import { locateDisplayRegion, recognizeVideo } from './display-ocr.js';
+import {
+  locateDisplayRegion,
+  recognizeVideo,
+  terminateDisplayOcr,
+} from './display-ocr.js';
+import {
+  getSpeechRecognitionStatus,
+  recognizeSpeech,
+} from './speech-recognition.js';
 import { findSequenceOrderViolation } from '../rules.js';
 
-const MAX_FILE_BYTES = 500 * 1024 * 1024;
+export const MAX_VIDEO_BYTES = 1024 * 1024 * 1024;
+export const VIDEO_EXTENSIONS = Object.freeze([
+  '.mp4', '.mov', '.m4v', '.mkv', '.webm',
+  '.avi', '.mpeg', '.mpg', '.3gp', '.3g2', '.ts', '.mts', '.m2ts'
+]);
 const MAX_DURATION_SECONDS = 30 * 60;
 
 export class AnalyzerError extends Error {
@@ -28,6 +40,7 @@ export class AnalyzerError extends Error {
       E_EXTENSION_UNSUPPORTED: 415,
       E_CODEC_UNSUPPORTED: 415,
       E_AUDIO_CODEC_UNSUPPORTED: 415,
+      E_TRANSCODE_FAILED: 422,
       E_EMPTY_VIDEO: 422,
       E_MEDIA_TOOL_MISSING: 503,
       E_DISPLAY_OCR_FAILED: 422,
@@ -79,6 +92,10 @@ export function getAnalyzerStatus(config = {}) {
   const ffmpeg = findExecutable(
     configuredFfmpeg ? [configuredFfmpeg] : ['ffmpeg']
   );
+  const speech = getSpeechRecognitionStatus({
+    ...config,
+    ffmpegPath: ffmpeg,
+  });
   return {
     available: Boolean(ffprobe && ffmpeg),
     mode: 'local-display-ocr',
@@ -90,10 +107,18 @@ export function getAnalyzerStatus(config = {}) {
     supportsDisplayOcr: true,
     supportsArbitraryVideoOcr: true,
     supportsMultipleQrCodesPerFrame: true,
+    explicitDeviceCardRequired: true,
     supportsTimeOrderRecognition: true,
     supportsExtraWeighingDetection: true,
     supportsWeighingPlateauMerge: true,
-    speechRecognition: 'removed',
+    supportsMediaTranscoding: true,
+    maxVideoBytes: MAX_VIDEO_BYTES,
+    videoExtensions: [...VIDEO_EXTENSIONS],
+    supportsSpeechKeywords: true,
+    speechRecognition: speech.available
+      ? 'local-whisper-cpp'
+      : 'unavailable',
+    speech,
     displayRegionConfigurable: true,
     supportsAutomaticDisplayRegion: true,
     unsupportedVideoBehavior: 'OCR 无法提取稳定示值时转待人工处理，人工核对或补录后进入判定流程',
@@ -211,23 +236,15 @@ async function probeMedia(filePath, ffprobePath, timeoutMs) {
     throw new AnalyzerError('E_TOO_LONG', `视频时长 ${Math.ceil(duration / 60)} 分钟，超过 30 分钟上限。`);
   }
   const codec = String(video.codec_name || '').toLowerCase();
-  if (codec !== 'h264') {
-    throw new AnalyzerError(
-      'E_CODEC_UNSUPPORTED',
-      `视频编码为 ${codec || '未知'}，系统仅接受 H.264。请在手机拍摄设置中选择“兼容性最佳”后重新上传。`,
-    );
+  if (!codec) {
+    throw new AnalyzerError('E_CODEC_UNSUPPORTED', '无法识别视频流编码。');
   }
-  if (audio && String(audio.codec_name || '').toLowerCase() !== 'aac') {
-    throw new AnalyzerError(
-      'E_AUDIO_CODEC_UNSUPPORTED',
-      `音频编码为 ${audio.codec_name || '未知'}，系统仅接受 AAC。`,
-    );
-  }
+  const audioCodec = String(audio?.codec_name || '').toLowerCase() || null;
 
   return {
     duration,
     videoCodec: codec,
-    audioCodec: audio?.codec_name || null,
+    audioCodec,
     width: Number(video.width) || null,
     height: Number(video.height) || null,
     frameRate: parseFrameRate(video.r_frame_rate),
@@ -249,6 +266,73 @@ export async function inspectVideoMetadata({ filePath, config = {} } = {}) {
   ]);
   const timeoutMs = Number(config.analysisTimeoutMs) || 20 * 60_000;
   return probeMedia(resolved, ffprobePath, timeoutMs);
+}
+
+export function mediaNeedsTranscode(filePath, media) {
+  const extension = extname(String(filePath || '')).toLowerCase();
+  return extension !== '.mp4'
+    || String(media?.videoCodec || '').toLowerCase() !== 'h264'
+    || Boolean(media?.audioCodec && String(media.audioCodec).toLowerCase() !== 'aac');
+}
+
+export async function transcodeVideoForCompatibility({
+  filePath,
+  outputPath,
+  config = {},
+} = {}) {
+  const source = filePath ? resolve(filePath) : '';
+  const target = outputPath ? resolve(outputPath) : '';
+  if (!source || !existsSync(source)) {
+    throw new AnalyzerError('E_FILE_MISSING', '待转码视频不存在。');
+  }
+  if (!target) {
+    throw new AnalyzerError('E_TRANSCODE_FAILED', '未指定转码输出路径。');
+  }
+  const ffmpegPath = findExecutable([
+    config.ffmpegPath,
+    process.env.FFMPEG_PATH,
+    'ffmpeg',
+    'C:\\ffmpeg\\bin\\ffmpeg.exe',
+    'D:\\ffmpeg\\ffmpeg-7.1-full_build\\bin\\ffmpeg.exe',
+  ]);
+  if (!ffmpegPath) {
+    throw new AnalyzerError(
+      'E_MEDIA_TOOL_MISSING',
+      '未找到 FFmpeg，无法将视频转换为兼容格式。',
+    );
+  }
+  const timeoutMs = Number(config.transcodeTimeoutMs)
+    || Math.max(Number(config.analysisTimeoutMs) || 0, 30 * 60_000);
+  const result = await runProcess(ffmpegPath, [
+    '-hide_banner',
+    '-loglevel', 'error',
+    '-y',
+    '-i', source,
+    '-map', '0:v:0',
+    '-map', '0:a:0?',
+    '-map_metadata', '0',
+    '-vf',
+    "scale='min(1920,iw)':'min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
+    '-c:v', 'libx264',
+    '-preset', 'veryfast',
+    '-crf', '20',
+    '-pix_fmt', 'yuv420p',
+    '-c:a', 'aac',
+    '-b:a', '128k',
+    '-movflags', '+faststart',
+    '-sn',
+    '-dn',
+    target,
+  ], { timeoutMs });
+  if (result.code !== 0 || !existsSync(target)) {
+    throw new AnalyzerError(
+      'E_TRANSCODE_FAILED',
+      '视频转码失败，源文件可能使用了不受支持的编码或已经损坏。',
+      '失败',
+      String(result.stderr || '').slice(-2000),
+    );
+  }
+  return target;
 }
 
 export async function captureManualEvidence({
@@ -282,6 +366,7 @@ export async function captureManualEvidence({
     throw new AnalyzerError('E_MEDIA_TOOL_MISSING', 'FFmpeg 未安装，无法保存人工补录识别截图。');
   }
   const media = await probeMedia(resolved, ffprobePath, timeoutMs);
+  try {
   const located = await locateDisplayRegion({
     ffmpegPath,
     filePath: resolved,
@@ -377,6 +462,9 @@ export async function captureManualEvidence({
     displayRegionSource: located?.source || 'default-fallback',
     displayRegionConfidence: located?.confidence ?? null,
   };
+  } finally {
+    await terminateDisplayOcr();
+  }
 }
 
 function normalizeDeviceList(devices) {
@@ -688,13 +776,20 @@ export async function analyzeVideo(context = {}) {
     throw new AnalyzerError('E_FILE_MISSING', '上传的视频文件不存在或已被清理。');
   }
   const extension = extname(filePath).toLowerCase();
-  if (!['.mp4', '.mov'].includes(extension)) {
-    throw new AnalyzerError('E_EXTENSION_UNSUPPORTED', '仅支持 MP4、MOV 视频文件。');
+  if (!VIDEO_EXTENSIONS.includes(extension)) {
+    throw new AnalyzerError(
+      'E_EXTENSION_UNSUPPORTED',
+      `不支持 ${extension || '未知'} 视频容器。`,
+    );
   }
   const size = statSync(filePath).size;
   if (size <= 0) throw new AnalyzerError('E_EMPTY_VIDEO', '上传的视频文件为空。');
-  if (size > MAX_FILE_BYTES) {
-    throw new AnalyzerError('E_TOO_LARGE', '视频文件超过 500MB 上限。');
+  const maxBytes = Number(config.maxVideoBytes) || MAX_VIDEO_BYTES;
+  if (size > maxBytes) {
+    throw new AnalyzerError(
+      'E_TOO_LARGE',
+      `视频文件超过 ${Math.round(maxBytes / 1024 ** 2)}MB 上限。`,
+    );
   }
 
   const sha256 = context.sha256
@@ -723,16 +818,42 @@ export async function analyzeVideo(context = {}) {
     : (uploadedBy ? [{ id: uploadedBy }] : []);
   const effectiveStartedAt = metadataStartTime(media.creationTime)
     || String(context.startedAt || '');
+  const allowInferredDeviceForRegression =
+    context.allowInferredDeviceForRegression === true;
+  const expectedRegressionDevice = allowInferredDeviceForRegression
+    ? findDevice(devices, context.expectedDeviceId)
+    : null;
+  const recognitionDevices = expectedRegressionDevice
+    ? [expectedRegressionDevice]
+    : devices;
   let recognition;
   try {
     recognition = await recognizeVideo({
       ffmpegPath,
       filePath,
       media,
-      devices,
-      config,
+      devices: recognitionDevices,
+      config: {
+        ...config,
+        requireExplicitDeviceCard: !allowInferredDeviceForRegression,
+        regressionDeviceId: allowInferredDeviceForRegression
+          ? context.expectedDeviceId || null
+          : null,
+      },
     });
   } catch (error) {
+    if (error?.code === 'E_DEVICE_CARD_REQUIRED') {
+      throw new AnalyzerError(
+        'E_DEVICE_CARD_REQUIRED',
+        error.message,
+        '待人工处理',
+        {
+          sha256,
+          media,
+          cards: error.cards || [],
+        },
+      );
+    }
     throw new AnalyzerError(
       'E_DISPLAY_OCR_FAILED',
       `本地显示屏 OCR 未能生成有效读数：${error.message}`,
@@ -741,8 +862,16 @@ export async function analyzeVideo(context = {}) {
         sha256,
         media,
         details: error.stack?.split('\n').slice(0, 4).join('\n') || null,
+        ...(config.debugOcr && error.diagnostics
+          ? { diagnostics: error.diagnostics }
+          : {}),
       },
     );
+  }
+  if (getSpeechRecognitionStatus({ ...config, ffmpegPath }).available) {
+    // Free the persistent Tesseract worker before loading whisper.cpp. This
+    // trades a small re-initialization cost for a lower peak memory footprint.
+    await terminateDisplayOcr();
   }
 
   const decodedCards = recognition.cards || [];
@@ -753,25 +882,34 @@ export async function analyzeVideo(context = {}) {
     evidence: cardEvidence
   } = parseCardIdentities(decodedCards, knownAccounts, devices);
 
-  const inferredDevice = findDevice(devices, recognition.deviceId);
+  const inferredDevice = findDevice(
+    devices,
+    recognition.inferredDeviceId || recognition.deviceId,
+  );
   const cardDevice = deviceIdentities.length === 1
     ? findDevice(devices, deviceIdentities[0])
     : null;
-  if (cardDevice && inferredDevice && cardDevice.id !== inferredDevice.id) {
+  if (recognition.deviceIdentityConflict) {
+    const conflict = recognition.deviceIdentityConflict;
     throw new AnalyzerError(
       'E_DEVICE_IDENTITY_CONFLICT',
-      `设备卡识别为 ${cardDevice.id}，读数匹配为 ${inferredDevice.id}，未生成正式记录`,
+      `设备卡识别为 ${conflict.cardDeviceId}，读数稳定匹配为 ` +
+        `${conflict.inferredDeviceId}，未生成正式记录`,
       '待人工处理',
-      { cardDeviceId: cardDevice.id, inferredDeviceId: inferredDevice.id },
+      conflict,
     );
   }
-  const device = cardDevice || inferredDevice;
+  const device = cardDevice || (allowInferredDeviceForRegression ? inferredDevice : null);
   if (!device) {
     throw new AnalyzerError(
-      'E_DEVICE_NOT_REGISTERED',
-      `设备卡或 OCR 读数未能匹配已登记天平（${recognition.deviceId || '未知设备'}）。`,
+      'E_DEVICE_CARD_REQUIRED',
+      '未明确识别到唯一且已登记的设备卡，不能使用读数标称点推断设备身份。',
       '待人工处理',
-      { deviceId: recognition.deviceId },
+      {
+        deviceId: recognition.deviceId,
+        deviceIdentities,
+        cardConflicts,
+      },
     );
   }
 
@@ -805,11 +943,24 @@ export async function analyzeVideo(context = {}) {
       '多余段不会在规则判定前被截断',
     );
   }
+
+  // ASR is intentionally serialized after display OCR. On low-specification
+  // hosts this avoids running OCR and speech inference at the same time.
+  const speech = await recognizeSpeech({
+    ffmpegPath,
+    filePath,
+    media,
+    segments: detectedSegments,
+    config,
+  });
+  if (speech.warnings?.length) warnings.push(...speech.warnings);
+
   const grouped = [[], [], []];
   for (const readout of recognition.readouts) {
     if (readout.point >= 0 && readout.point < 3) grouped[readout.point].push(readout);
   }
   const readouts = [];
+  const missingReadoutKeys = [];
   for (let point = 0; point < 3; point += 1) {
     const matches = grouped[point].sort((left, right) => left.off - right.off);
     for (let idx = 1; idx <= 3; idx += 1) {
@@ -833,7 +984,7 @@ export async function analyzeVideo(context = {}) {
           recognizedText: '未识别到该次稳定示值',
           evidenceStatus: 'missing',
         });
-        warnings.push(`${key} 未从视频中识别到满足稳定性要求的读数`);
+        missingReadoutKeys.push(key);
         continue;
       }
       readouts.push({
@@ -842,6 +993,12 @@ export async function analyzeVideo(context = {}) {
         evidenceStatus: 'ocr-frame',
       });
     }
+  }
+  if (missingReadoutKeys.length) {
+    warnings.push(
+      `未从视频中识别到 ${missingReadoutKeys.length} 个稳定示值：`
+      + `${missingReadoutKeys.join('、')}；对应记录项已标记为缺失`,
+    );
   }
 
   for (const readout of readouts) {
@@ -998,12 +1155,14 @@ export async function analyzeVideo(context = {}) {
   }
   if (cardConflicts.length) warnings.push(...cardConflicts);
 
+  const uniqueWarnings = [...new Set(warnings)];
   return {
     engine: recognition.ocrEngine,
     personCard,
     deviceCard,
     deviceId: device.id,
-    inferredDeviceId: inferredDevice?.id || recognition.deviceId || null,
+    inferredDeviceId: inferredDevice?.id || recognition.inferredDeviceId
+      || recognition.deviceId || null,
     cardConflicts,
     startTime: effectiveStartedAt,
     startTimeSource: metadataStartTime(media.creationTime) ? 'video-creation-time' : 'user-confirmed',
@@ -1014,7 +1173,7 @@ export async function analyzeVideo(context = {}) {
     rangeTransition: recognition.rangeTransition || null,
     readouts,
     screenshots,
-    warnings,
+    warnings: uniqueWarnings,
     recognition: {
       schemaVersion: 1,
       strategy: 'independent-time-ordered-weighing-segments',
@@ -1023,10 +1182,22 @@ export async function analyzeVideo(context = {}) {
       pointCounts: detectedCounts,
       totalSegments: recognitionSegments.length,
       orderViolation,
-      stableWindowSeconds: 3,
+      stableWindowSeconds: 2,
       corrections: recognition.corrections || {
         mergedSameWeighingWindows: [],
         discardedTransientReadings: [],
+        discardedUnstableCandidates: [],
+        unloadedSeparations: [],
+        lowConfidenceReadings: [],
+      },
+      deviceEvidence: recognition.deviceEvidence || [],
+      deviceIdentityConflict: recognition.deviceIdentityConflict || null,
+      speech: {
+        state: speech.state,
+        requiresReview: speech.requiresReview,
+        matchedCount: speech.sequence?.matchedCount || 0,
+        conflictCount: speech.sequence?.conflictCount || 0,
+        unresolvedCount: speech.sequence?.unresolvedCount || 0,
       },
     },
     ocr: {
@@ -1037,15 +1208,31 @@ export async function analyzeVideo(context = {}) {
       displayRegionSource: recognition.displayRegionSource,
       displayRegionConfidence: recognition.displayRegionConfidence,
       displayRegionMatches: recognition.displayRegionMatches,
+      displayRegionPolarity: recognition.displayRegionPolarity,
       displayRegionCandidates: recognition.displayRegionCandidates,
       deviceInference: deviceCard ? 'qr' : 'registered-points',
       personInference: personCard ? 'qr' : 'missing',
       decodedCardCount: decodedCards.length,
       cardConflicts,
       recognizedSegments: recognitionSegments.length,
+      observationSource: recognition.observationSource,
+      unitStrategy: 'explicit-then-g-mg-fallback',
       sequenceStrategy: 'independent-time-ordered-weighing-segments',
+      debug: config.debugOcr === true
+        ? {
+          groups: recognition.debugGroups || [],
+          samples: recognition.debugSamples || [],
+          sequenceSamples: recognition.debugSequenceSamples || [],
+          rawSamples: recognition.debugRawSamples || [],
+          frameCandidates: recognition.debugFrameCandidates || [],
+          deviceCandidateScores: recognition.deviceCandidateScores || [],
+        }
+        : undefined,
     },
-    capabilityNote: '读数由本地视频帧 OCR 和稳定段检测生成；低置信或缺失项必须人工核对。',
+    speech,
+    capabilityNote:
+      '读数由本地视频帧 OCR 和稳定段检测生成；ASR 仅生成语音候选，'
+      + '低置信、缺失或编号冲突项必须人工核对。',
   };
 }
 
