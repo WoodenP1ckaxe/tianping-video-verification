@@ -75,6 +75,7 @@ const requiredFiles = [
   'src/api.js',
   'src/auth.js',
   'src/db.js',
+  'src/services/analysis-worker.js',
   'src/services/display-ocr.js',
   'src/services/speech-recognition.js',
   'src/rules.js',

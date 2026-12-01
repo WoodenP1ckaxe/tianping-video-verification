@@ -685,6 +685,7 @@ tr.row-muted td { color: #7a8e9e; background: #fafbfc; }
 .modal {
   width: min(100%, 520px);
   max-height: min(90vh, 820px);
+  min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -695,11 +696,18 @@ tr.row-muted td { color: #7a8e9e; background: #fafbfc; }
 }
 .modal.wide { width: min(100%, 820px); }
 @keyframes modal-in { from { opacity: 0; transform: translateY(8px) scale(.99); } }
-.modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 17px 19px 13px; border-bottom: 1px solid var(--line-soft); }
+.modal > form {
+  min-height: 0;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  overflow: hidden;
+}
+.modal-head { flex: 0 0 auto; display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 17px 19px 13px; border-bottom: 1px solid var(--line-soft); }
 .modal-head h2 { margin: 0; font-size: 15px; }
 .modal-head p { margin: 3px 0 0; color: var(--muted); font-size: 10px; }
-.modal-body { padding: 17px 19px; overflow: auto; }
-.modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 19px 16px; border-top: 1px solid var(--line-soft); }
+.modal-body { min-height: 0; flex: 1 1 auto; padding: 17px 19px; overflow: auto; overscroll-behavior: contain; }
+.modal-foot { flex: 0 0 auto; display: flex; justify-content: flex-end; gap: 8px; padding: 12px 19px 16px; border-top: 1px solid var(--line-soft); }
 .modal-close { width: 29px; height: 29px; padding: 0; border: 0; border-radius: 7px; color: var(--muted); background: #f1f5f8; font-size: 18px; }
 
 .toast-root { position: fixed; z-index: 150; right: 20px; bottom: 20px; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }

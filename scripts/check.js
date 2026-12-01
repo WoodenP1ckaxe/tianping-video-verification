@@ -142,6 +142,7 @@ const required = [
   'src/auth.js',
   'src/db.js',
   'src/rules.js',
+  'src/services/analysis-worker.js',
   'src/services/analyzer.js',
   'src/services/exporter.js',
   'src/services/queue.js',

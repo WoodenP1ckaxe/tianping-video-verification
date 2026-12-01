@@ -31,6 +31,7 @@ import {
   evaluateAndSnapshot,
   recordTolerance
 } from './judgments.js';
+import { AnalysisWorkerRunner } from './analysis-worker.js';
 
 function cleanError(error) {
   return {
@@ -177,15 +178,12 @@ export class AnalysisQueue {
     this.stopping = false;
     this.activeTaskId = null;
     this.analyzer = typeof analyzer === 'function' ? analyzer : null;
+    this.analysisWorker = new AnalysisWorkerRunner();
   }
 
   async loadAnalyzer() {
     if (!this.analyzer) {
-      const module = await import('./analyzer.js');
-      if (typeof module.analyzeVideo !== 'function') {
-        throw new Error('分析适配器未导出 analyzeVideo');
-      }
-      this.analyzer = module.analyzeVideo;
+      this.analyzer = (context) => this.analysisWorker.run(context);
     }
     return this.analyzer;
   }
@@ -215,6 +213,7 @@ export class AnalysisQueue {
     this.running = false;
     clearTimeout(this.timer);
     this.timer = null;
+    await this.analysisWorker.terminate();
     await terminateDisplayOcr();
     if (this.activeTaskId) {
       try {

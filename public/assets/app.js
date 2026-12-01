@@ -990,6 +990,9 @@ function pageTasks() {
     <div class="alert info mt12">
       当前任务：${esc(queue.currentTask ? `${queue.currentTask.id} · ${queue.currentTask.file}` : '无')} ·
       平均单段分析耗时：${esc(formatDuration(queue.averageSegmentDurationMs ?? queue.averageDurationMs))}
+      ${tasks.some((task) => task.status === '分析中')
+        ? '<div class="mt8">视频分析在独立后台工作线程中执行，页面可继续操作；任务状态每 3.5 秒自动刷新。</div>'
+        : ''}
     </div>
     <section class="card mt16">
       <div class="card-head"><div><h2>任务明细</h2><p>队列状态自动刷新；管理员可取消排队任务、重试失败任务或人工补录</p></div>
@@ -4845,7 +4848,7 @@ document.addEventListener('click', async (event) => {
 document.addEventListener('submit', async (event) => {
   event.preventDefault();
   const form = event.target;
-  if (form.id === 'modal-form') {
+  if (form.getAttribute('id') === 'modal-form') {
     const modal = state.modal;
     if (!modal?.onConfirm) return;
     const submit = form.querySelector('[type="submit"]');

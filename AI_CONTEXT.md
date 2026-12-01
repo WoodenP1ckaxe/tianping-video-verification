@@ -15,6 +15,7 @@
 - `src/db.js`：SQLite schema、初始化数据、事务、持久化映射。
 - `src/rules.js`：九次示值、稳定段、量程切换和容差判定纯函数。
 - `src/services/uploads.js`：分片上传、哈希与上传会话。
+- `src/services/analysis-worker.js`：在独立工作线程执行 CPU/OCR 分析，避免阻塞 HTTP 服务。
 - `src/services/queue.js`：串行分析队列及重启恢复。
 - `src/services/analyzer.js`：媒体校验、OCR 结果整理与人工处理适配。
 - `src/services/display-ocr.js`：逐秒帧提取、七段码模板 OCR、Tesseract 回退、稳定段提取。
