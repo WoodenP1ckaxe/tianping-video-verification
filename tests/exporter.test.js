@@ -76,6 +76,7 @@ test('中文字体 PDF 引擎可离线加载', () => {
 });
 
 test('单条记录生成有效 PDF 容器和中文嵌入字体', () => {
+  const fontBytes = getPdfExportStatus().fontBytes;
   const buffer = generateRecordPdf(makeRecord(), device, {
     inspectorName: '李一',
     verifierName: '齐一',
@@ -88,8 +89,9 @@ test('单条记录生成有效 PDF 容器和中文嵌入字体', () => {
   assert.equal(text.includes('%%EOF'), true);
   assert.ok(buffer.length > 100_000);
   assert.ok(
-    buffer.length < 15 * 1024 * 1024,
-    `单页 PDF 应压缩字体流，实际 ${Math.round(buffer.length / 1024 / 1024)} MiB`
+    buffer.length < fontBytes * 0.9,
+    `单页 PDF 应明显小于原始字体，PDF ${Math.round(buffer.length / 1024 / 1024)} MiB，`
+    + `字体 ${Math.round(fontBytes / 1024 / 1024)} MiB`
   );
 });
 
