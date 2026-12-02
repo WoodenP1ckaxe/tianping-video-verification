@@ -4,6 +4,10 @@ import {
   statSync,
 } from 'node:fs';
 import {
+  deflateRawSync,
+  deflateSync,
+} from 'node:zlib';
+import {
   calculateLimits,
   evaluateRecord,
   formatNumber,
@@ -15,9 +19,9 @@ const A4_PORTRAIT = Object.freeze({ width: 595.28, height: 841.89 });
 const A4_LANDSCAPE = Object.freeze({ width: 841.89, height: 595.28 });
 const FONT_CANDIDATES = Object.freeze([
   process.env.PDF_FONT_PATH,
+  'C:\\Windows\\Fonts\\simhei.ttf',
   'C:\\Windows\\Fonts\\NotoSansSC-VF.ttf',
   'C:\\Windows\\Fonts\\Deng.ttf',
-  'C:\\Windows\\Fonts\\simhei.ttf',
   '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
   '/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf',
   '/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc',
@@ -250,6 +254,7 @@ function loadFont() {
   loadedFontCache = {
     path,
     data: fontData,
+    compressedData: deflateSync(fontData, { level: 9 }),
     name: 'NotoSansCJK',
     unitsPerEm,
     glyphWidth,
@@ -502,20 +507,24 @@ class PdfDocument {
       `/FontFile2 6 0 R >>`,
     );
     objects.set(6, {
-      dictionary: `<< /Length ${this.font.data.length} /Length1 ${this.font.data.length} >>`,
-      stream: this.font.data,
+      dictionary: `<< /Length ${this.font.compressedData.length} ` +
+        `/Length1 ${this.font.data.length} /Filter /FlateDecode >>`,
+      stream: this.font.compressedData,
     });
+    const encodedToUnicode = Buffer.from(toUnicode, 'utf8');
+    const compressedToUnicode = deflateSync(encodedToUnicode);
     objects.set(7, {
-      dictionary: `<< /Length ${Buffer.byteLength(toUnicode, 'utf8')} >>`,
-      stream: Buffer.from(toUnicode, 'utf8'),
+      dictionary: `<< /Length ${compressedToUnicode.length} /Filter /FlateDecode >>`,
+      stream: compressedToUnicode,
     });
 
     for (let index = 0; index < this.pages.length; index += 1) {
       const page = this.pages[index];
       const content = Buffer.from(contentStreams[index], 'utf8');
+      const compressedContent = deflateSync(content);
       objects.set(contentObjects[index], {
-        dictionary: `<< /Length ${content.length} >>`,
-        stream: content,
+        dictionary: `<< /Length ${compressedContent.length} /Filter /FlateDecode >>`,
+        stream: compressedContent,
       });
       objects.set(
         pageObjects[index],
@@ -1043,7 +1052,8 @@ function crc32(buffer) {
 }
 
 /**
- * 将多个本地 PDF 打包为 ZIP。采用 store 模式，不引入外部压缩依赖。
+ * 将多个本地 PDF 打包为 ZIP。对可缩小的条目使用 Deflate，避免分文件导出
+ * 因重复嵌入中文字体而生成异常大的归档。
  */
 export function generateZip(files) {
   if (!Array.isArray(files) || !files.length) throw new Error('ZIP 文件包至少需要一个文件');
@@ -1051,7 +1061,15 @@ export function generateZip(files) {
     const name = String(file.name || '').replaceAll('\\', '/').replace(/^\/+/, '');
     if (!name || name.includes('../')) throw new Error('ZIP 文件名无效');
     const data = Buffer.isBuffer(file.data) ? file.data : Buffer.from(file.data || []);
-    return { name: Buffer.from(name, 'utf8'), data, crc: crc32(data) };
+    const compressed = deflateRawSync(data, { level: 6 });
+    const useCompression = compressed.length < data.length;
+    return {
+      name: Buffer.from(name, 'utf8'),
+      data,
+      payload: useCompression ? compressed : data,
+      method: useCompression ? 8 : 0,
+      crc: crc32(data)
+    };
   });
   const localParts = [];
   const centralParts = [];
@@ -1061,26 +1079,26 @@ export function generateZip(files) {
     local.writeUInt32LE(0x04034B50, 0);
     local.writeUInt16LE(20, 4);
     local.writeUInt16LE(0x0800, 6);
-    local.writeUInt16LE(0, 8);
+    local.writeUInt16LE(entry.method, 8);
     local.writeUInt16LE(0, 10);
     local.writeUInt16LE(0, 12);
     local.writeUInt32LE(entry.crc, 14);
-    local.writeUInt32LE(entry.data.length, 18);
+    local.writeUInt32LE(entry.payload.length, 18);
     local.writeUInt32LE(entry.data.length, 22);
     local.writeUInt16LE(entry.name.length, 26);
     local.writeUInt16LE(0, 28);
-    localParts.push(local, entry.name, entry.data);
+    localParts.push(local, entry.name, entry.payload);
 
     const central = Buffer.alloc(46);
     central.writeUInt32LE(0x02014B50, 0);
     central.writeUInt16LE(20, 4);
     central.writeUInt16LE(20, 6);
     central.writeUInt16LE(0x0800, 8);
-    central.writeUInt16LE(0, 10);
+    central.writeUInt16LE(entry.method, 10);
     central.writeUInt16LE(0, 12);
     central.writeUInt16LE(0, 14);
     central.writeUInt32LE(entry.crc, 16);
-    central.writeUInt32LE(entry.data.length, 20);
+    central.writeUInt32LE(entry.payload.length, 20);
     central.writeUInt32LE(entry.data.length, 24);
     central.writeUInt16LE(entry.name.length, 28);
     central.writeUInt16LE(0, 30);
@@ -1090,7 +1108,7 @@ export function generateZip(files) {
     central.writeUInt32LE(0, 38);
     central.writeUInt32LE(offset, 42);
     centralParts.push(central, entry.name);
-    offset += local.length + entry.name.length + entry.data.length;
+    offset += local.length + entry.name.length + entry.payload.length;
   }
   const centralDirectory = Buffer.concat(centralParts);
   const end = Buffer.alloc(22);
@@ -1514,7 +1532,7 @@ export function generateSopPdf(options = {}) {
     size: 9,
     color: [0.67, 0.79, 0.86],
   });
-  document.text(margin + 22, 655, `版本 1.1 · ${formatDateTime(options.exportedAt || new Date()).slice(0, 10)}`, {
+  document.text(margin + 22, 655, `版本 1.2 · ${formatDateTime(options.exportedAt || new Date()).slice(0, 10)}`, {
     size: 8.5,
     color: [0.67, 0.79, 0.86],
   });
@@ -1560,7 +1578,7 @@ export function generateSopPdf(options = {}) {
   heading('系统管理员', 1);
   bullet('管理账号、角色、天平档案、模板、分析队列、备份、容量和审计日志。');
   bullet('在运行状态页按“每台在用天平每天 1 次记录”查看容量和预计存储时长。');
-  bullet('账号口令允许无限次重试；错误达到 5 次后，后续每次登录必须输入验证码。');
+  bullet('已知账号连续 5 次口令错误会锁定 10 分钟；未知账号按来源地址限流。当前登录流程不使用图片验证码。');
   bullet('组织操作培训，并将本流程 PDF 提供给全部使用人员。');
 
   layout = startPage('二维码、统计与问题处理');

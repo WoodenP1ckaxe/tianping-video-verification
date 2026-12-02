@@ -84,8 +84,13 @@ test('单条记录生成有效 PDF 容器和中文嵌入字体', () => {
   assert.equal(text.startsWith('%PDF-1.7'), true);
   assert.equal(text.includes('/Type /Font'), true);
   assert.equal(text.includes('/FontFile2'), true);
+  assert.equal(text.includes('/Filter /FlateDecode'), true);
   assert.equal(text.includes('%%EOF'), true);
   assert.ok(buffer.length > 100_000);
+  assert.ok(
+    buffer.length < 15 * 1024 * 1024,
+    `单页 PDF 应压缩字体流，实际 ${Math.round(buffer.length / 1024 / 1024)} MiB`
+  );
 });
 
 test('未复核和已作废记录带对应水印', () => {
@@ -114,6 +119,17 @@ test('分文件导出的 ZIP 使用可校验的本地文件容器', () => {
   assert.match(zip.toString('utf8'), /天平校验记录_F002_20260928\.pdf/);
   assert.equal(zip.readUInt32LE(zip.length - 22), 0x06054B50);
   assert.equal(zip.readUInt16LE(zip.length - 12), 2);
+});
+
+test('ZIP 对可压缩内容使用 Deflate 并保留原始大小', () => {
+  const repeated = Buffer.from('天平校验导出重复内容'.repeat(5000));
+  const zip = generateZip([{ name: 'repeat.txt', data: repeated }]);
+  assert.equal(zip.readUInt16LE(8), 8);
+  const compressedSize = zip.readUInt32LE(18);
+  const uncompressedSize = zip.readUInt32LE(22);
+  assert.equal(uncompressedSize, repeated.length);
+  assert.ok(compressedSize < uncompressedSize);
+  assert.ok(zip.length < repeated.length);
 });
 
 test('PDF 使用历史模板快照的字段、标称点和页脚配置', () => {

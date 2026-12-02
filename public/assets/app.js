@@ -855,7 +855,12 @@ function pageDashboard() {
 
 function recordsTable(records, options = {}) {
   if (!records.length) return `<div class="empty"><strong>暂无记录</strong>符合当前范围的校验记录会显示在这里。</div>`;
-  const limit = options.compact ? records.length : 50;
+  const requestedLimit = Number(options.limit);
+  const limit = Number.isSafeInteger(requestedLimit) && requestedLimit > 0
+    ? Math.min(records.length, requestedLimit)
+    : options.compact
+      ? records.length
+      : Math.min(records.length, 50);
   return `
     <div class="table-wrap desktop-table">
       <table>
@@ -1407,7 +1412,7 @@ function pageRecordDetail(record) {
     actionButtons.push(`<button class="btn btn-primary" data-action="submit-record" data-id="${attr(record.id)}">${icon('check')}一键提交</button>`);
   }
   if (isRole('verifier') && record.status === '已提交') {
-    actionButtons.push(`<button class="btn btn-success" data-action="confirm-record" data-id="${attr(record.id)}">${icon('check')}电子签名确认</button>`);
+    actionButtons.push(`<button class="btn btn-success" data-action="confirm-record" data-id="${attr(record.id)}">${icon('check')}复核并确认</button>`);
     actionButtons.push(`<button class="btn btn-secondary" data-action="reject-record" data-id="${attr(record.id)}">退回修改</button>`);
   }
   if (isRole('admin') && record.status !== '已作废') {
@@ -1760,8 +1765,8 @@ function pageHistory(deviceId) {
     <div class="grid grid-4">
       ${[
         ['筛选记录', view.total, '服务端筛选总数'],
-        ['有效记录', active.length, '已排除作废记录'],
-        ['不合格记录', abnormal.length, '异常同样完成复核归档'],
+        ['本页有效', active.length, '当前分页已排除作废记录'],
+        ['本页不合格', abnormal.length, '当前分页异常已复核归档'],
         ['最近校验', records[0]?.date || '—', records[0] ? accountName(records[0].inspector) : '暂无记录']
       ].map(([label, value, note], index) => `
         <article class="card stat-card ${index === 2 ? 'amber' : 'teal'}">
@@ -1771,7 +1776,7 @@ function pageHistory(deviceId) {
     <section class="card mt16">
       <div class="card-head"><div><h2>历史记录</h2><p>按校验日期倒序显示；异常记录在判定列明确标注</p></div>
         <span class="muted small">第 ${view.page} / ${view.totalPages} 页</span></div>
-      ${recordsTable(records)}
+      ${recordsTable(records, { compact: true })}
       <div class="row between mt12">
         <button class="btn btn-secondary btn-sm" data-action="history-page" data-device="${attr(device.id)}" data-page="${view.page - 1}" ${view.page <= 1 ? 'disabled' : ''}>上一页</button>
         <button class="btn btn-secondary btn-sm" data-action="history-page" data-device="${attr(device.id)}" data-page="${view.page + 1}" ${view.page >= view.totalPages ? 'disabled' : ''}>下一页</button>
@@ -2287,7 +2292,7 @@ function pageHelp() {
           <details><summary>人员卡和设备卡能否同屏？</summary><p>可以。分析器会在一帧内检测多个二维码，也会跨多个抽样帧合并身份；只要最终各识别到唯一且一致的有效卡片即可。</p></details>
           <details><summary>读数波动很小，图上看不出来怎么办？</summary><p>历史页使用“示值误差（mg）”作为纵轴，并按当前天平的实测波动自动缩放，不把曲线压在 0～Max 的大范围中。</p></details>
           <details><summary>为什么自动记录还要人工确认清洁和水平？</summary><p>本地 ASR 可生成口述候选，但语音可能受环境噪声、口音或编号冲突影响。清洁、水平调节和内部校正结果必须由操作人员结合现场观察确认；稳定读数段始终是称重次数的主依据。</p></details>
-          <details><summary>口令输错很多次会锁定吗？</summary><p>不会锁定，可以无限次重试。错误达到 5 次后，每次登录均需输入图中验证码。</p></details>
+          <details><summary>口令输错很多次会锁定吗？</summary><p>已知账号连续 5 次口令错误会锁定 10 分钟；未知账号按来源地址限流。当前不使用图片验证码。</p></details>
         </div>
       </section>
     </div>`;
@@ -4079,9 +4084,9 @@ async function handleAction(action, element) {
       const record = recordDetailById(id);
       if (!record) return;
       confirmModal({
-        title: `电子签名确认 ${id}`,
-        message: `复核确认人：${state.data.user.name}。签名后全部字段锁定，如需更正只能由管理员作废并重新拍摄校验。`,
-        primary: '确认并签名',
+        title: `复核并确认 ${id}`,
+        message: `复核确认人：${state.data.user.name}。确认后全部字段锁定，如需更正只能由管理员作废并重新拍摄校验。`,
+        primary: '复核并确认',
         onConfirm: async () => {
           await api(`/api/records/${encodeURIComponent(id)}/confirm`, { method: 'POST', body: {} });
           closeModal();
